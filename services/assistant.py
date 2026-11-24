@@ -1,0 +1,517 @@
+"""Provider-switchable air-quality assistant using local Ollama or Gemini."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import time
+import html
+import xml.etree.ElementTree as ET
+from typing import Any
+from urllib.parse import urlparse
+
+import requests
+from dotenv import load_dotenv
+
+
+
+def _humanize_label(value: str) -> str:
+    """Turn XML/JSON field names into normal labels."""
+    value = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", value)
+    value = value.replace("_", " ").replace("-", " ")
+    return " ".join(part.capitalize() for part in value.split())
+
+
+def _json_value_to_text(value: Any, label: str | None = None, depth: int = 0) -> str:
+    """Convert nested JSON data into readable labels and bullet points."""
+    indent = "  " * min(depth, 3)
+    if isinstance(value, dict):
+        parts: list[str] = []
+        for key, item in value.items():
+            key_text = _humanize_label(str(key))
+            rendered = _json_value_to_text(item, key_text, depth + 1)
+            if rendered:
+                parts.append(rendered)
+        if label and parts:
+            return f"{indent}{label}\n" + "\n".join(parts)
+        return "\n".join(parts)
+
+    if isinstance(value, list):
+        parts = []
+        for item in value:
+            rendered = _json_value_to_text(item, None, depth + 1).strip()
+            if rendered:
+                parts.append(f"{'  ' * min(depth, 3)}• {rendered}")
+        if label and parts:
+            return f"{indent}{label}\n" + "\n".join(parts)
+        return "\n".join(parts)
+
+    if value is None:
+        return f"{indent}{label}: Not provided" if label else ""
+
+    if isinstance(value, bool):
+        text_value = "Yes" if value else "No"
+    else:
+        text_value = str(value).strip()
+
+    if not text_value:
+        return ""
+    if label:
+        return f"{indent}{label}: {text_value}"
+    return f"{indent}{text_value}"
+
+
+def _xml_element_to_text(element: ET.Element, depth: int = 0) -> str:
+    """Convert an XML element tree into readable plain text."""
+    tag = str(element.tag).split("}")[-1]
+    label = _humanize_label(tag)
+    root_tags = {"response", "answer", "result", "output", "root", "message", "data"}
+    list_tags = {"item", "step", "recommendation", "action", "point", "bullet"}
+    heading_tags = {
+        "summary", "assessment", "current situation", "air quality", "air quality context",
+        "practical next steps", "recommendations", "precautions", "why this matters",
+        "suggested alternatives", "important limitations", "conclusion", "explanation",
+        "source information", "data source", "health guidance",
+    }
+
+    own_text = (element.text or "").strip()
+    child_parts = [_xml_element_to_text(child, depth + 1) for child in list(element)]
+    child_parts = [part for part in child_parts if part]
+    tail_parts = [(child.tail or "").strip() for child in list(element) if (child.tail or "").strip()]
+
+    if tag.casefold() in root_tags:
+        parts = ([own_text] if own_text else []) + child_parts + tail_parts
+        return "\n".join(part for part in parts if part)
+
+    if tag.casefold() in list_tags:
+        body = " ".join(part.strip() for part in ([own_text] + child_parts + tail_parts) if part)
+        return f"{'  ' * min(depth - 1, 2)}• {body}" if body else ""
+
+    if not child_parts:
+        body = own_text
+        if not body:
+            return ""
+        if label.casefold() in heading_tags:
+            return f"{'  ' * min(depth, 2)}{label}\n{'  ' * min(depth, 2)}{body}"
+        return f"{'  ' * min(depth, 2)}{label}: {body}"
+
+    heading = label if label.casefold() in heading_tags or depth == 0 else label
+    body_parts = ([own_text] if own_text else []) + child_parts + tail_parts
+    body = "\n".join(part for part in body_parts if part)
+    if not heading or heading.casefold() in {"Item", "Text", "Content"}:
+        return body
+    return f"{'  ' * min(depth, 2)}{heading}\n{body}"
+
+
+def _strip_model_control_sections(text: str) -> str:
+    """Remove model control tokens and private reasoning sections."""
+    # If a model emits channel markers, show only its final answer channel.
+    channel_pattern = re.compile(r"<\|channel\|>\s*([a-zA-Z_]+)")
+    matches = list(channel_pattern.finditer(text))
+    if matches:
+        final_parts: list[str] = []
+        for index, match in enumerate(matches):
+            channel = match.group(1).casefold()
+            end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
+            segment = text[match.end():end]
+            if channel in {"final", "answer"}:
+                final_parts.append(segment)
+        if final_parts:
+            text = "\n".join(final_parts)
+        else:
+            # Do not expose a model's analysis-only channel.
+            text = re.sub(r"<\|channel\|>\s*analysis.*", "", text, flags=re.IGNORECASE | re.DOTALL)
+
+    # Remove common reasoning tags, including their contents.
+    text = re.sub(r"<think\b[^>]*>.*?</think\s*>", "", text, flags=re.IGNORECASE | re.DOTALL)
+    text = re.sub(r"<analysis\b[^>]*>.*?</analysis\s*>", "", text, flags=re.IGNORECASE | re.DOTALL)
+    text = re.sub(r"<reasoning\b[^>]*>.*?</reasoning\s*>", "", text, flags=re.IGNORECASE | re.DOTALL)
+
+    # Remove remaining Harmony-style transport/control tokens.
+    text = re.sub(r"<\|(?:im_start|im_end|fim_prefix|fim_middle|fim_suffix|ghissue|ghreview|begin_of_task|end_of_task|start|end|assistant|user|system|meta_sep|meta_start|message|return|call)\|>", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"<\|(?:channel|format)\|>\s*[a-zA-Z0-9_-]+", "", text, flags=re.IGNORECASE)
+    return text.strip()
+
+
+def _format_markup_as_text(text: str) -> str:
+    """Convert XML/HTML-like output into readable text without exposing tags."""
+    candidate = text.strip()
+    candidate = re.sub(r"^```(?:xml|html|xhtml)\s*", "", candidate, flags=re.IGNORECASE)
+    candidate = re.sub(r"\s*```$", "", candidate)
+    candidate = html.unescape(candidate)
+
+    # XML is preferred because it preserves the semantic nesting of structured answers.
+    looks_like_xml = bool(re.match(r"^(?:<\?xml[^>]*>\s*)?<[/!?A-Za-z][^>]*>", candidate))
+    if looks_like_xml:
+        try:
+            root = ET.fromstring(candidate)
+            converted = _xml_element_to_text(root)
+            if converted.strip():
+                return converted
+        except ET.ParseError:
+            pass
+
+    # Also handle incomplete or HTML-style tags using a conservative tag stripper.
+    if re.search(r"</?(?:p|div|br|li|ul|ol|h[1-6]|section|article|strong|em|b|i)\b", candidate, re.IGNORECASE):
+        candidate = re.sub(r"<br\s*/?>", "\n", candidate, flags=re.IGNORECASE)
+        candidate = re.sub(r"</(?:p|div|section|article|h[1-6])\s*>", "\n", candidate, flags=re.IGNORECASE)
+        candidate = re.sub(r"<li\b[^>]*>", "\n• ", candidate, flags=re.IGNORECASE)
+        candidate = re.sub(r"</li\s*>", "\n", candidate, flags=re.IGNORECASE)
+        candidate = re.sub(r"</?(?:ul|ol|p|div|section|article|h[1-6]|strong|em|b|i)\b[^>]*>", "", candidate, flags=re.IGNORECASE)
+
+    # Strip any remaining well-formed inline tags, but preserve their text.
+    candidate = re.sub(r"</?[A-Za-z][A-Za-z0-9_.:-]*(?:\s+[^<>]*?)?\s*/?>", "", candidate)
+    return candidate
+
+
+def _normalize_model_output(raw_output: Any) -> str:
+    """Return readable plain text from model output (XML, JSON, Markdown or text)."""
+    if raw_output is None:
+        return ""
+    text = str(raw_output).replace("\ufeff", "").strip()
+    if not text:
+        return ""
+
+    text = _strip_model_control_sections(text)
+
+    # Decode common escaped Markdown seen in model responses.
+    text = text.replace(r"\*", "*").replace(r"\_", "_")
+    text = text.replace(r"\#", "#").replace(r"\-", "-")
+
+    candidate = text.strip()
+    candidate = re.sub(r"^```(?:json|application/json)\s*", "", candidate, flags=re.IGNORECASE)
+    candidate = re.sub(r"\s*```$", "", candidate)
+
+    # JSON-wrapped answers are converted into labelled text and bullet points.
+    if candidate.startswith(("{", "[")):
+        try:
+            parsed = json.loads(candidate)
+            if isinstance(parsed, dict):
+                # Prefer the actual answer field when an API wrapper is returned.
+                answer_keys = ("answer", "response", "content", "text", "message")
+                for key in answer_keys:
+                    if key in parsed and isinstance(parsed[key], (str, list, dict)):
+                        primary = _json_value_to_text(parsed[key], None)
+                        extras = {
+                            name: value for name, value in parsed.items()
+                            if name not in answer_keys and value not in (None, "", [], {})
+                        }
+                        extra_text = _json_value_to_text(extras) if extras else ""
+                        candidate = primary + ("\n\nAdditional information\n" + extra_text if extra_text else "")
+                        break
+                else:
+                    candidate = _json_value_to_text(parsed)
+            else:
+                candidate = _json_value_to_text(parsed)
+        except (json.JSONDecodeError, TypeError, ValueError):
+            pass
+
+    # XML/HTML wrappers are flattened into normal headings and lines.
+    candidate = _format_markup_as_text(candidate)
+
+    # Convert Markdown emphasis and headings into simple readable text because
+    # the current chat UI displays escaped text rather than rendering Markdown.
+    candidate = re.sub(r"^\s{0,3}#{1,6}\s*", "", candidate, flags=re.MULTILINE)
+    candidate = candidate.replace("**", "").replace("__", "")
+    candidate = re.sub(r"(?<!\w)\*(?!\s)(.+?)(?<!\s)\*(?!\w)", r"\1", candidate)
+    candidate = re.sub(r"(?<!\w)_(?!\s)(.+?)(?<!\s)_(?!\w)", r"\1", candidate)
+    candidate = re.sub(r"^\s*[-*]\s+", "• ", candidate, flags=re.MULTILINE)
+
+    # Clean whitespace and repeated blank lines while retaining paragraph breaks.
+    candidate = candidate.replace(r"\n", "\n").replace(r"\t", " ")
+    candidate = candidate.replace("\r\n", "\n").replace("\r", "\n")
+    candidate = re.sub(r"[\t ]+\n", "\n", candidate)
+    candidate = re.sub(r"\n[\t ]+", "\n", candidate)
+    candidate = re.sub(r"\n{3,}", "\n\n", candidate)
+    return candidate.strip()
+
+def _as_number(value: Any) -> float | None:
+    try:
+        return float(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _local_fallback_answer(
+    question: str,
+    profile: dict[str, Any],
+    snapshot: dict[str, Any],
+    share_health_details: bool,
+    reason: str,
+) -> dict[str, str]:
+    """Create transparent deterministic guidance when the selected AI provider fails."""
+    model = snapshot.get("model") or {}
+    current = model.get("current") or {}
+    aqi = _as_number(current.get("us_aqi"))
+    timestamp = current.get("time") or "not supplied by the source"
+    city = snapshot.get("city") or profile.get("city") or "the selected location"
+    state = snapshot.get("state") or profile.get("state") or ""
+    location = f"{city}, {state}".strip(", ")
+
+    if aqi is None:
+        assessment = (
+            f"I could not retrieve a current modelled AQI estimate for {location}. "
+            "I will not guess a pollution number. Check a reliable local environmental monitoring source before making an outdoor decision."
+        )
+        general_steps = [
+            "Check an official local monitoring source and confirm the measurement timestamp.",
+            "Avoid assuming that a nearby city's reading represents your street or building.",
+            "For a child, older adult, or person with a known heart or lung condition, use their clinician's advice when planning strenuous outdoor activity.",
+        ]
+    else:
+        if aqi <= 50:
+            category = "Good"
+            general_steps = [
+                "Normal outdoor activities are generally reasonable based on this model estimate, while staying alert to local smoke or dust events.",
+                "Recheck conditions before prolonged or strenuous activity because neighbourhood conditions can differ.",
+            ]
+        elif aqi <= 100:
+            category = "Moderate"
+            general_steps = [
+                "Most people can usually continue their routine, but unusually sensitive people may prefer lighter or shorter outdoor exertion if symptoms occur.",
+                "Recheck the reading before extended outdoor exercise.",
+            ]
+        elif aqi <= 150:
+            category = "Unhealthy for sensitive groups"
+            general_steps = [
+                "Children, older adults, and people with heart or lung conditions should consider reducing prolonged or strenuous outdoor exertion.",
+                "Consider moving strenuous exercise indoors and checking local official readings before outdoor plans.",
+            ]
+        elif aqi <= 200:
+            category = "Unhealthy"
+            general_steps = [
+                "Prefer indoor activities and reduce prolonged or strenuous outdoor exertion.",
+                "Check local official guidance and recheck conditions before necessary travel.",
+            ]
+        elif aqi <= 300:
+            category = "Very unhealthy"
+            general_steps = [
+                "Avoid strenuous outdoor activity and consider postponing non-essential outdoor plans.",
+                "Follow local public-health advisories and check local public-health information where available.",
+            ]
+        else:
+            category = "Hazardous"
+            general_steps = [
+                "Avoid outdoor exertion and follow official local public-health guidance.",
+                "Seek urgent medical help for severe breathing difficulty, chest pain, fainting, or other emergency symptoms.",
+            ]
+        assessment = (
+            f"For {location}, the latest available Open-Meteo/CAMS model estimate is US AQI {aqi:g} "
+            f"({category}), timestamped {timestamp}. This is a model estimate, not an official national AQI value or a station measurement."
+        )
+
+    health_context = "No age or health notes were shared with the assistant for this answer."
+    if share_health_details:
+        health_context = (
+            "You selected the option to share this profile's age and health notes, but the selected AI provider "
+            "was unavailable. Those details were not sent to an AI provider and were not used to create an individual medical assessment."
+        )
+
+    answer = (
+        "UtilityForge quick guidance (local fallback; the selected AI model is unavailable).\n\n"
+        f"**Your question:** {question.strip()}\n\n"
+        f"**Available air-quality context:** {assessment}\n"
+        "**Practical next steps:**\n"
+        + "\n".join(f"- {step}" for step in general_steps)
+        + "\n\n**Why this matters:** Modelled city-level information can help you plan, but it cannot represent every street or indoor space. Use the timestamp and source to judge how current the information is.\n\n"
+        + health_context
+        + "\n\nThis is general information, not a diagnosis or treatment plan."
+    )
+    return {"answer": _normalize_model_output(answer), "provider": "local_fallback", "notice": reason}
+
+
+def _build_prompt(
+    question: str,
+    profile: dict[str, Any],
+    location_snapshot: dict[str, Any],
+    share_health_details: bool,
+) -> str:
+    safe_profile_context: dict[str, Any] = {"health_details_shared": False}
+    if share_health_details:
+        safe_profile_context = {
+            "health_details_shared": True,
+            "age_years": profile.get("age"),
+            "user_supplied_health_notes": profile.get("medical_notes", ""),
+        }
+
+    prompt_context = {
+        "selected_household_member": safe_profile_context,
+        "location_being_checked": {
+            "city": location_snapshot.get("city"),
+            "state": location_snapshot.get("state"),
+        },
+        "separate_cams_model_estimate": location_snapshot.get("model"),
+        "model_estimate_error": location_snapshot.get("model_error"),
+        "current_question": question.strip(),
+    }
+
+    instructions = """
+You are UtilityForge, a careful, beginner-friendly urban air-quality assistant for families.
+Answer in plain language. Give a short assessment, practical steps, and explain why they matter.
+Use supplied facts only. Never invent an AQI value, station reading, timestamp, or source.
+DATA RULES:
+- Open-Meteo/CAMS values are model estimates. If a US AQI value is supplied, call it a modelled US AQI estimate; do not present it as an official station reading or national AQI.
+- State sources and timestamps. If data is missing or stale, say so.
+- A city-level model value is not street-level monitoring and does not measure an entire route.
+PERSONAL SAFETY:
+- General information only, not diagnosis or treatment. Never prescribe or change medicine.
+- Do not infer an unreported condition.
+- Only use age and health notes if the user explicitly enabled sharing for this answer.
+- For severe breathing difficulty, chest pain, fainting, blue lips, or another emergency, advise urgent local medical help.
+- Do not claim plants replace source control or a correctly sized and maintained particle filter. Do not promise a mask, purifier, or route makes exposure completely safe.
+TRAVEL:
+- Explain that a destination check is city-level, not route-by-route exposure tracking.
+- The application checks data when asked or refreshed; it does not track background location or send live alerts.
+If there is insufficient data, say exactly what is missing and give safe general next steps without making up a measurement.
+OUTPUT FORMAT: Always answer in clear, natural, human-readable English. Use short headings and simple bullet points where helpful. Do not wrap the answer in XML, HTML, JSON, YAML, code fences, or other machine-readable formats. Do not include internal reasoning, analysis tags, tool-call syntax, or control tokens.
+"""
+    return instructions + "\n\nCURRENT FACTS (JSON):\n" + json.dumps(prompt_context, ensure_ascii=False, default=str)
+
+
+def _ollama_chat_url(base_url: str) -> str:
+    """Accept either the server root or its native /api base URL."""
+    base = base_url.strip().rstrip("/")
+    if not base:
+        base = "http://127.0.0.1:11434"
+    return f"{base}/chat" if base.endswith("/api") else f"{base}/api/chat"
+
+
+def _generate_ollama_answer(full_prompt: str, share_health_details: bool) -> dict[str, str]:
+    base_url = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").strip().rstrip("/")
+    model_name = os.getenv("OLLAMA_MODEL", "gpt-oss:20b").strip()
+    api_key = os.getenv("OLLAMA_API_KEY", "").strip()
+    timeout_seconds = max(30, min(int(os.getenv("OLLAMA_TIMEOUT_SECONDS", "300")), 900))
+    request_url = _ollama_chat_url(base_url)
+    parsed = urlparse(base_url)
+    cloud_request = parsed.scheme == "https" and parsed.netloc.casefold() in {"ollama.com", "www.ollama.com"}
+
+    if cloud_request and not api_key:
+        raise RuntimeError("Ollama Cloud was selected, but OLLAMA_API_KEY is empty. For a local Ollama server, use http://127.0.0.1:11434 and leave the key blank.")
+
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    response = requests.post(
+        request_url,
+        headers=headers,
+        json={
+            "model": model_name,
+            "messages": [{"role": "user", "content": full_prompt}],
+            "stream": False,
+            "keep_alive": "5m",
+        },
+        timeout=(8, timeout_seconds),
+    )
+    if response.status_code == 404:
+        raise RuntimeError(f"Ollama could not find model '{model_name}'. Check the model name with 'ollama list' or download it with 'ollama pull {model_name}'.")
+    if response.status_code in {401, 403}:
+        raise RuntimeError("Ollama rejected the API key. Check OLLAMA_API_KEY. Local Ollama at 127.0.0.1:11434 does not require an API key.")
+    response.raise_for_status()
+    payload = response.json()
+    answer = _normalize_model_output((payload.get("message") or {}).get("content") or "")
+    if not answer:
+        raise RuntimeError("Ollama returned an empty response. Check that the selected model supports chat requests.")
+
+    mode = "cloud" if cloud_request else "local"
+    privacy_notice = (
+        "The selected family details were shared with Ollama Cloud for this answer."
+        if share_health_details and mode == "cloud"
+        else "The selected family details were sent only to the local Ollama service on this computer."
+        if share_health_details
+        else "No family health notes were shared for this answer."
+    )
+    return {
+        "answer": answer,
+        "provider": "ollama",
+        "model": model_name,
+        "execution_mode": mode,
+        "notice": privacy_notice,
+    }
+
+
+def _generate_gemini_answer(full_prompt: str, model_name: str) -> dict[str, str]:
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError("Gemini is selected, but GEMINI_API_KEY is empty.")
+    try:
+        from google import genai
+    except ImportError as error:
+        raise RuntimeError("The google-genai package is not installed. Install the project requirements.") from error
+
+    client = None
+    try:
+        client = genai.Client(api_key=api_key)
+        last_error: Exception | None = None
+        for attempt in range(3):
+            try:
+                response = client.models.generate_content(model=model_name, contents=full_prompt)
+                answer = _normalize_model_output(response.text or "")
+                if not answer:
+                    raise RuntimeError("Gemini returned an empty response.")
+                return {"answer": answer, "provider": "gemini", "model": model_name, "execution_mode": "cloud", "notice": ""}
+            except Exception as error:
+                last_error = error
+                message = str(error).casefold()
+                transient = any(token in message for token in ("503", "unavailable", "high demand", "429", "rate limit", "500", "502", "temporarily"))
+                if transient and attempt < 2:
+                    time.sleep(1.0 * (attempt + 1))
+                    continue
+                raise
+        raise RuntimeError("Gemini could not complete the request.") from last_error
+    finally:
+        if client is not None:
+            close = getattr(client, "close", None)
+            if callable(close):
+                close()
+
+
+def _friendly_provider_error(provider: str, error: Exception, model_name: str) -> str:
+    message = str(error).casefold()
+    if isinstance(error, requests.ConnectionError):
+        return "Ollama is selected but UtilityForge cannot reach its server. Open the Ollama app, confirm the model server is running, and check OLLAMA_BASE_URL."
+    if isinstance(error, requests.Timeout):
+        return "The selected Ollama model did not respond before the timeout. Try again, increase OLLAMA_TIMEOUT_SECONDS, or use a smaller model."
+    if "could not find model" in message or "404" in message:
+        return str(error)
+    if "401" in message or "403" in message or "api key" in message:
+        return str(error)
+    if provider == "gemini":
+        if "429" in message or "resource_exhausted" in message or "quota" in message:
+            return "Gemini is rate-limited or the available quota has been reached. Check your AI Studio usage and retry later."
+        if "404" in message or "not found" in message:
+            return f"Gemini could not find the configured model ({model_name}). Check GEMINI_MODEL in .env."
+        return "Gemini could not complete the request. Check its API key, model setting and network connection."
+    return "Ollama could not complete the request. Check the Ollama server, selected model and connection settings."
+
+
+def generate_air_quality_answer(
+    question: str,
+    profile: dict[str, Any],
+    location_snapshot: dict[str, Any],
+    share_health_details: bool,
+) -> dict[str, str]:
+    """Use the explicitly selected provider; never silently send local prompts to another cloud provider."""
+    load_dotenv()
+    if not question.strip():
+        raise ValueError("Type a question before sending it to the assistant.")
+
+    provider = os.getenv("LLM_PROVIDER", "ollama").strip().casefold()
+    prompt = _build_prompt(question, profile, location_snapshot, share_health_details)
+    model_name = ""
+
+    try:
+        if provider == "ollama":
+            model_name = os.getenv("OLLAMA_MODEL", "gpt-oss:20b").strip()
+            return _generate_ollama_answer(prompt, share_health_details)
+        if provider == "gemini":
+            model_name = os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip()
+            return _generate_gemini_answer(prompt, model_name)
+        raise RuntimeError("Unknown LLM_PROVIDER. Set it to 'ollama' or 'gemini'.")
+    except Exception as error:
+        reason = _friendly_provider_error(provider, error, model_name)
+        fallback = _local_fallback_answer(question, profile, location_snapshot, share_health_details, reason)
+        fallback["provider_error_type"] = type(error).__name__
+        fallback["selected_provider"] = provider or "unknown"
+        return fallback
