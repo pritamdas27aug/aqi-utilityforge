@@ -39,3 +39,143 @@ def test_topbar_uses_right_aligned_grid_layout():
     css = (PROJECT / "web" / "static" / "styles.css").read_text(encoding="utf-8")
     assert ".topbar { position: sticky; top: 0; z-index: 30; display: grid; grid-template-columns: minmax(0,1fr) auto;" in css
     assert ".topbar-right { margin-left: auto; display: flex; align-items: center; justify-content: flex-end;" in css
+
+
+def test_family_navigation_has_one_family_entry():
+    html = (PROJECT / "web" / "index.html").read_text(encoding="utf-8")
+    assert html.count('data-page="family"') == 1
+    assert "Health Profiles</button>" not in html
+    assert '<link rel="icon" type="image/svg+xml" href="/static/favicon.svg">' in html
+
+
+def test_chat_uses_current_location_without_city_fields():
+    app_js = (PROJECT / "web" / "static" / "app.js").read_text(encoding="utf-8")
+    assert 'id="chat-city"' not in app_js
+    assert 'id="chat-state"' not in app_js
+    assert 'id="chat-location-error"' not in app_js
+    assert "function findLocationConflict" not in app_js
+    assert 'class="chat-location-summary"' in app_js
+    assert "Mention a city in your question to check that city instead." in app_js
+    assert "function ensureChatLocation()" in app_js
+    assert "if (state.activePage === 'chat') ensureChatLocation();" in app_js
+    assert "input.value = button.dataset.prompt" in app_js
+    assert 'data-prompt="What air-quality information should I check before travelling tomorrow morning?"' in app_js
+
+
+def test_identity_copy_distinguishes_account_owner():
+    app_js = (PROJECT / "web" / "static" / "app.js").read_text(encoding="utf-8")
+    html = (PROJECT / "web" / "index.html").read_text(encoding="utf-8")
+    assert "function isSelfProfile(profile = activeProfile())" in app_js
+    assert "'Guidance for: select a household profile'" in app_js
+    assert "function updateChatIdentityCopy()" in app_js
+    assert "id=\"chat-profile-label\"" in app_js
+    assert "id=\"chat-privacy-owner\"" in app_js
+    assert "id=\"chat-consent-text\"" in app_js
+    assert "$('#chat-profile')?.addEventListener('change', updateChatIdentityCopy)" in app_js
+    assert "isSelfProfile(guidanceProfile)" in app_js
+    assert "Account owner" in html
+    assert "Household manager" not in html
+
+
+def test_assistant_renderer_preserves_section_headings():
+    app_js = (PROJECT / "web" / "static" / "app.js").read_text(encoding="utf-8")
+    css = (PROJECT / "web" / "static" / "styles.css").read_text(encoding="utf-8")
+    assert "const ASSISTANT_SECTION_LABELS = new Set([" in app_js
+    assert "function isAssistantTableSeparator(line)" in app_js
+    assert "function normalizeAssistantLines(lines)" in app_js
+    assert "'how to check'" in app_js
+    assert "'remember'" in app_js
+    assert "ASSISTANT_SECTION_LABELS.has(label.toLowerCase())" in app_js
+    assert "const numbered = line.match(" in app_js
+    assert 'class="assistant-steps"' in app_js
+    assert ".chat-bubble ol > li > strong" in css
+
+
+def test_sign_out_clears_login_and_password_toggle():
+    app_js = (PROJECT / "web" / "static" / "app.js").read_text(encoding="utf-8")
+    assert "function clearAuthForms()" in app_js
+    assert "['#login-form', '#forgot-password-form', '#reset-password-form', '#register-form'].forEach(selector => $(selector)?.reset());" in app_js
+    assert "if (input) input.type = 'password';" in app_js
+    assert "clearAuthForms();" in app_js
+    assert "$('#login-username')?.focus();" in app_js
+
+
+def test_login_page_has_recovery_question_password_reset_flow():
+    html = (PROJECT / "web" / "index.html").read_text(encoding="utf-8")
+    app_js = (PROJECT / "web" / "static" / "app.js").read_text(encoding="utf-8")
+    backend = (PROJECT / "backend.py").read_text(encoding="utf-8")
+    assert 'id="forgot-password-link"' in html
+    assert "Forgot your password?" in html
+    assert 'id="forgot-password-form"' in html
+    assert 'id="forgot-username"' in html
+    assert 'id="reset-password-form"' in html
+    assert 'id="reset-token"' in html
+    assert 'id="reset-question"' in html
+    assert 'id="reset-answer"' in html
+    assert 'id="register-recovery-question"' in html
+    assert 'id="register-recovery-answer"' in html
+    assert "api('/api/auth/recovery-question'" in app_js
+    assert "api('/api/auth/reset-password'" in app_js
+    assert "api('/api/account/recovery-question'" in app_js
+    assert 'id="recovery-question-form"' in app_js
+    assert "Password recovery" in app_js
+    assert "needs a recovery question saved" in html
+    assert "const formElement = event.currentTarget;" in app_js
+    assert "formElement.reset();" in app_js
+    assert "event.currentTarget.reset();" not in app_js
+    assert "email: form.get('email')" not in app_js
+    assert "api('/api/auth/forgot-password'" not in app_js
+    assert "auth-dev-link" not in html
+    assert "SMTP" not in html
+    assert "class RecoveryQuestionInput" in backend
+    assert "class ResetPasswordInput" in backend
+    assert "class RecoveryAnswerInput" in backend
+    assert "def save_recovery_question" in backend
+    assert "def forgot_password" not in backend
+
+
+def test_failed_login_keeps_password_reset_option():
+    html = (PROJECT / "web" / "index.html").read_text(encoding="utf-8")
+    app_js = (PROJECT / "web" / "static" / "app.js").read_text(encoding="utf-8")
+    assert html.index('id="login-password"') < html.index('id="forgot-password-link"')
+    assert html.index('id="forgot-password-link"') < html.index('id="remember-me"')
+
+    start = app_js.index("$('#login-form').addEventListener")
+    end = app_js.index("$('#forgot-password-link')?.addEventListener")
+    login_handler = app_js[start:end]
+    assert "showAuthMessage(error.message);" in login_handler
+    assert "setAuthTab" not in login_handler
+    assert "$('#login-form').classList" not in login_handler
+
+
+def test_five_minute_refresh_has_live_countdown():
+    app_js = (PROJECT / "web" / "static" / "app.js").read_text(encoding="utf-8")
+    html = (PROJECT / "web" / "index.html").read_text(encoding="utf-8")
+    assert "const AUTO_REFRESH_MS = 5 * 60 * 1000;" in app_js
+    assert "function formatCountdown(milliseconds)" in app_js
+    assert "function refreshCountdownText()" in app_js
+    assert "function ensureAutoRefresh()" in app_js
+    assert "async function runAutoRefresh()" in app_js
+    assert "await refreshSelectedAirQuality({ quiet: true });" in app_js
+    assert "ensureAutoRefresh();" in app_js
+    assert "stopAutoRefresh();" in app_js
+    assert 'id="aqi-refresh-countdown"' in html
+    assert "next update in" in app_js
+
+
+def test_hourly_notifications_use_browser_prompt_and_ai_endpoint():
+    app_js = (PROJECT / "web" / "static" / "app.js").read_text(encoding="utf-8")
+    sw = (PROJECT / "web" / "sw.js").read_text(encoding="utf-8")
+    assert "const NOTIFICATION_INTERVAL_MS = 60 * 60 * 1000;" in app_js
+    assert "function notificationPermission()" in app_js
+    assert "async function registerNotificationWorker()" in app_js
+    assert "await Notification.requestPermission();" in app_js
+    assert "registration.showNotification(title, options)" in app_js
+    assert "async function generateHourlyNotification(options = {})" in app_js
+    assert "api('/api/notifications/check'" in app_js
+    assert "api('/api/notifications'" in app_js
+    assert "id=\"enable-notifications\"" in app_js
+    assert "id=\"send-test-notification\"" in app_js
+    assert "Health notes are never included in notifications." in app_js
+    assert "notificationclick" in sw
+    assert "utilityforge:open-notifications" in sw

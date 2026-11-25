@@ -63,4 +63,4 @@ Configure `HOME_ASSISTANT_URL`, `HOME_ASSISTANT_TOKEN` and `HOME_ASSISTANT_SENSO
 
 ## 7. Test limitation
 
-The automated tests mock Open-Meteo, Gemini and Home Assistant responses. They do not prove that the user's internet connection, browser permission, Gemini key or smart-home devices are live and reachable. Those need to be verified on the user's own machine.
+The automated tests mock Open-Meteo, the configured AI provider and Home Assistant responses. They do not prove that the user's internet connection, browser permission, AI provider key or smart-home devices are live and reachable. Those need to be verified on the user's own machine.

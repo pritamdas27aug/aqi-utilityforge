@@ -1,4 +1,4 @@
-"""Provider-switchable air-quality assistant using local Ollama or Gemini."""
+"""Provider-switchable air-quality assistant with a transparent local fallback."""
 
 from __future__ import annotations
 
@@ -15,12 +15,59 @@ import requests
 from dotenv import load_dotenv
 
 
+def assistant_status() -> dict[str, Any]:
+    """Return provider-neutral AI configuration details for the settings screen."""
+    load_dotenv()
+    provider = os.getenv("LLM_PROVIDER", "ollama").strip().casefold() or "ollama"
+    if provider == "gemini":
+        model = os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip()
+        configured = bool(os.getenv("GEMINI_API_KEY", "").strip())
+    else:
+        model = os.getenv("OLLAMA_MODEL", "gpt-oss:20b").strip()
+        base_url = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").strip().rstrip("/")
+        parsed = urlparse(base_url)
+        cloud = parsed.scheme == "https" and parsed.netloc.casefold() in {"ollama.com", "www.ollama.com"}
+        configured = bool(os.getenv("OLLAMA_API_KEY", "").strip()) if cloud else True
+    return {"provider": provider, "configured": configured, "model": model, "local_fallback": True}
+
+
+def is_self_profile(profile: dict[str, Any] | None) -> bool:
+    """Return True when the profile belongs to the signed-in account owner."""
+    if not profile:
+        return False
+    return bool(profile.get("is_primary")) or str(profile.get("relationship", "")).strip().casefold() == "you"
+
 
 def _humanize_label(value: str) -> str:
-    """Turn XML/JSON field names into normal labels."""
+    """Turn XML/JSON field names into natural sentence-case labels."""
     value = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", value)
     value = value.replace("_", " ").replace("-", " ")
-    return " ".join(part.capitalize() for part in value.split())
+    words = value.split()
+    if not words:
+        return ""
+    rendered = []
+    for index, word in enumerate(words):
+        if len(word) > 1 and word.isupper():
+            rendered.append(word)
+        elif index == 0:
+            rendered.append(word.capitalize())
+        else:
+            rendered.append(word.lower())
+    return " ".join(rendered)
+
+
+SECTION_LABELS = {
+    "summary", "assessment", "current situation", "air quality", "air quality context",
+    "how to check", "what to check", "where to check", "when to check",
+    "practical next steps", "recommendations", "precautions", "why this matters",
+    "suggested alternatives", "important limitations", "conclusion", "explanation",
+    "source information", "data source", "health guidance", "additional information",
+    "short assessment", "remember", "key takeaways",
+}
+
+
+def _is_section_label(label: str | None) -> bool:
+    return str(label or "").strip().rstrip(":").casefold() in SECTION_LABELS
 
 
 def _json_value_to_text(value: Any, label: str | None = None, depth: int = 0) -> str:
@@ -58,6 +105,8 @@ def _json_value_to_text(value: Any, label: str | None = None, depth: int = 0) ->
     if not text_value:
         return ""
     if label:
+        if _is_section_label(label):
+            return f"{indent}{label}\n{indent}{text_value}"
         return f"{indent}{label}: {text_value}"
     return f"{indent}{text_value}"
 
@@ -66,14 +115,12 @@ def _xml_element_to_text(element: ET.Element, depth: int = 0) -> str:
     """Convert an XML element tree into readable plain text."""
     tag = str(element.tag).split("}")[-1]
     label = _humanize_label(tag)
-    root_tags = {"response", "answer", "result", "output", "root", "message", "data"}
-    list_tags = {"item", "step", "recommendation", "action", "point", "bullet"}
-    heading_tags = {
-        "summary", "assessment", "current situation", "air quality", "air quality context",
-        "practical next steps", "recommendations", "precautions", "why this matters",
-        "suggested alternatives", "important limitations", "conclusion", "explanation",
-        "source information", "data source", "health guidance",
+    root_tags = {
+        "response", "answer", "result", "output", "root", "message", "data",
+        "ul", "ol", "div", "section", "article", "p",
     }
+    list_tags = {"item", "step", "recommendation", "action", "point", "bullet", "li"}
+    inline_tags = {"strong", "em", "b", "i", "span", "a", "code", "small"}
 
     own_text = (element.text or "").strip()
     child_parts = [_xml_element_to_text(child, depth + 1) for child in list(element)]
@@ -88,18 +135,21 @@ def _xml_element_to_text(element: ET.Element, depth: int = 0) -> str:
         body = " ".join(part.strip() for part in ([own_text] + child_parts + tail_parts) if part)
         return f"{'  ' * min(depth - 1, 2)}• {body}" if body else ""
 
+    if tag.casefold() in inline_tags or re.fullmatch(r"h[1-6]", tag.casefold()):
+        return own_text
+
     if not child_parts:
         body = own_text
         if not body:
             return ""
-        if label.casefold() in heading_tags:
+        if _is_section_label(label):
             return f"{'  ' * min(depth, 2)}{label}\n{'  ' * min(depth, 2)}{body}"
         return f"{'  ' * min(depth, 2)}{label}: {body}"
 
-    heading = label if label.casefold() in heading_tags or depth == 0 else label
+    heading = label
     body_parts = ([own_text] if own_text else []) + child_parts + tail_parts
     body = "\n".join(part for part in body_parts if part)
-    if not heading or heading.casefold() in {"Item", "Text", "Content"}:
+    if not heading or heading.casefold() in {"item", "text", "content"}:
         return body
     return f"{'  ' * min(depth, 2)}{heading}\n{body}"
 
@@ -157,12 +207,49 @@ def _format_markup_as_text(text: str) -> str:
         candidate = re.sub(r"<br\s*/?>", "\n", candidate, flags=re.IGNORECASE)
         candidate = re.sub(r"</(?:p|div|section|article|h[1-6])\s*>", "\n", candidate, flags=re.IGNORECASE)
         candidate = re.sub(r"<li\b[^>]*>", "\n• ", candidate, flags=re.IGNORECASE)
-        candidate = re.sub(r"</li\s*>", "\n", candidate, flags=re.IGNORECASE)
+        candidate = re.sub(r"</li\s*>", "", candidate, flags=re.IGNORECASE)
         candidate = re.sub(r"</?(?:ul|ol|p|div|section|article|h[1-6]|strong|em|b|i)\b[^>]*>", "", candidate, flags=re.IGNORECASE)
 
     # Strip any remaining well-formed inline tags, but preserve their text.
     candidate = re.sub(r"</?[A-Za-z][A-Za-z0-9_.:-]*(?:\s+[^<>]*?)?\s*/?>", "", candidate)
     return candidate
+
+
+def _table_cells(line: str) -> list[str]:
+    """Split a Markdown table row into trimmed cell values."""
+    return [cell.strip() for cell in line.strip().strip("|").split("|")]
+
+
+def _is_table_separator(line: str) -> bool:
+    cells = _table_cells(line)
+    return bool(cells) and all(re.fullmatch(r":?-{3,}:?", cell) for cell in cells)
+
+
+def _markdown_tables_to_text(text: str) -> str:
+    """Turn Markdown tables into plain bullet lines the chat UI can display."""
+    lines = text.split("\n")
+    converted: list[str] = []
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        if line.strip().startswith("|") and index + 1 < len(lines) and _is_table_separator(lines[index + 1]):
+            headers = _table_cells(line)
+            index += 2
+            while index < len(lines) and lines[index].strip().startswith("|"):
+                values = _table_cells(lines[index])
+                pieces: list[str] = []
+                for position, value in enumerate(values):
+                    if not value:
+                        continue
+                    header = headers[position] if position < len(headers) else ""
+                    pieces.append(f"{header}: {value}" if header else value)
+                if pieces:
+                    converted.append("• " + " ".join(pieces))
+                index += 1
+            continue
+        converted.append(line)
+        index += 1
+    return "\n".join(converted)
 
 
 def _normalize_model_output(raw_output: Any) -> str:
@@ -209,6 +296,11 @@ def _normalize_model_output(raw_output: Any) -> str:
 
     # XML/HTML wrappers are flattened into normal headings and lines.
     candidate = _format_markup_as_text(candidate)
+
+    # Markdown tables and horizontal rules are not rendered by the chat UI, so
+    # flatten them into plain labelled bullets before the final cleanup.
+    candidate = _markdown_tables_to_text(candidate)
+    candidate = re.sub(r"^\s{0,3}(?:-{3,}|\*{3,}|_{3,})\s*$", "", candidate, flags=re.MULTILINE)
 
     # Convert Markdown emphasis and headings into simple readable text because
     # the current chat UI displays escaped text rather than rendering Markdown.
@@ -303,8 +395,9 @@ def _local_fallback_answer(
 
     health_context = "No age or health notes were shared with the assistant for this answer."
     if share_health_details:
+        owner = "your" if is_self_profile(profile) else "this profile's"
         health_context = (
-            "You selected the option to share this profile's age and health notes, but the selected AI provider "
+            f"You selected the option to share {owner} age and health notes, but the selected AI provider "
             "was unavailable. Those details were not sent to an AI provider and were not used to create an individual medical assessment."
         )
 
@@ -327,16 +420,20 @@ def _build_prompt(
     location_snapshot: dict[str, Any],
     share_health_details: bool,
 ) -> str:
-    safe_profile_context: dict[str, Any] = {"health_details_shared": False}
+    safe_profile_context: dict[str, Any] = {
+        "health_details_shared": False,
+        "is_you": is_self_profile(profile),
+    }
     if share_health_details:
         safe_profile_context = {
             "health_details_shared": True,
+            "is_you": is_self_profile(profile),
             "age_years": profile.get("age"),
             "user_supplied_health_notes": profile.get("medical_notes", ""),
         }
 
     prompt_context = {
-        "selected_household_member": safe_profile_context,
+        "selected_person": safe_profile_context,
         "location_being_checked": {
             "city": location_snapshot.get("city"),
             "state": location_snapshot.get("state"),
@@ -358,13 +455,14 @@ PERSONAL SAFETY:
 - General information only, not diagnosis or treatment. Never prescribe or change medicine.
 - Do not infer an unreported condition.
 - Only use age and health notes if the user explicitly enabled sharing for this answer.
+- When selected_person.is_you is true, refer to that person as "you" and never call them a family member. Otherwise, refer to the selected person without calling the signed-in account owner a family member.
 - For severe breathing difficulty, chest pain, fainting, blue lips, or another emergency, advise urgent local medical help.
 - Do not claim plants replace source control or a correctly sized and maintained particle filter. Do not promise a mask, purifier, or route makes exposure completely safe.
 TRAVEL:
 - Explain that a destination check is city-level, not route-by-route exposure tracking.
-- The application checks data when asked or refreshed; it does not track background location or send live alerts.
+- The application checks data for the location the user selected or shared; it never tracks background location. Hourly notifications reuse only that selected location while the app is open.
 If there is insufficient data, say exactly what is missing and give safe general next steps without making up a measurement.
-OUTPUT FORMAT: Always answer in clear, natural, human-readable English. Use short headings and simple bullet points where helpful. Do not wrap the answer in XML, HTML, JSON, YAML, code fences, or other machine-readable formats. Do not include internal reasoning, analysis tags, tool-call syntax, or control tokens.
+OUTPUT FORMAT: Always answer in clear, natural, human-readable English. Use short headings and simple bullet points where helpful. Do not use Markdown tables, pipe-delimited rows, or horizontal rules. Do not wrap the answer in XML, HTML, JSON, YAML, code fences, or other machine-readable formats. Do not include internal reasoning, analysis tags, tool-call syntax, or control tokens.
 """
     return instructions + "\n\nCURRENT FACTS (JSON):\n" + json.dumps(prompt_context, ensure_ascii=False, default=str)
 
@@ -377,7 +475,7 @@ def _ollama_chat_url(base_url: str) -> str:
     return f"{base}/chat" if base.endswith("/api") else f"{base}/api/chat"
 
 
-def _generate_ollama_answer(full_prompt: str, share_health_details: bool) -> dict[str, str]:
+def _generate_ollama_answer(full_prompt: str, share_health_details: bool, self_profile: bool = False) -> dict[str, str]:
     base_url = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").strip().rstrip("/")
     model_name = os.getenv("OLLAMA_MODEL", "gpt-oss:20b").strip()
     api_key = os.getenv("OLLAMA_API_KEY", "").strip()
@@ -415,12 +513,13 @@ def _generate_ollama_answer(full_prompt: str, share_health_details: bool) -> dic
         raise RuntimeError("Ollama returned an empty response. Check that the selected model supports chat requests.")
 
     mode = "cloud" if cloud_request else "local"
+    details_owner = "Your details" if self_profile else "The selected family member's details"
     privacy_notice = (
-        "The selected family details were shared with Ollama Cloud for this answer."
+        f"{details_owner} were shared with Ollama Cloud for this answer."
         if share_health_details and mode == "cloud"
-        else "The selected family details were sent only to the local Ollama service on this computer."
+        else f"{details_owner} were sent only to the local Ollama service on this computer."
         if share_health_details
-        else "No family health notes were shared for this answer."
+        else "No health notes were shared for this answer."
     )
     return {
         "answer": answer,
@@ -434,7 +533,7 @@ def _generate_ollama_answer(full_prompt: str, share_health_details: bool) -> dic
 def _generate_gemini_answer(full_prompt: str, model_name: str) -> dict[str, str]:
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key:
-        raise RuntimeError("Gemini is selected, but GEMINI_API_KEY is empty.")
+        raise RuntimeError("The selected cloud AI provider is missing its API key. Check GEMINI_API_KEY in .env.")
     try:
         from google import genai
     except ImportError as error:
@@ -449,7 +548,7 @@ def _generate_gemini_answer(full_prompt: str, model_name: str) -> dict[str, str]
                 response = client.models.generate_content(model=model_name, contents=full_prompt)
                 answer = _normalize_model_output(response.text or "")
                 if not answer:
-                    raise RuntimeError("Gemini returned an empty response.")
+                    raise RuntimeError("The AI model returned an empty response.")
                 return {"answer": answer, "provider": "gemini", "model": model_name, "execution_mode": "cloud", "notice": ""}
             except Exception as error:
                 last_error = error
@@ -459,7 +558,7 @@ def _generate_gemini_answer(full_prompt: str, model_name: str) -> dict[str, str]
                     time.sleep(1.0 * (attempt + 1))
                     continue
                 raise
-        raise RuntimeError("Gemini could not complete the request.") from last_error
+        raise RuntimeError("The AI model could not complete the request.") from last_error
     finally:
         if client is not None:
             close = getattr(client, "close", None)
@@ -479,10 +578,10 @@ def _friendly_provider_error(provider: str, error: Exception, model_name: str) -
         return str(error)
     if provider == "gemini":
         if "429" in message or "resource_exhausted" in message or "quota" in message:
-            return "Gemini is rate-limited or the available quota has been reached. Check your AI Studio usage and retry later."
+            return "The cloud AI model is rate-limited or its quota has been reached. Check your AI provider's usage page and retry later."
         if "404" in message or "not found" in message:
-            return f"Gemini could not find the configured model ({model_name}). Check GEMINI_MODEL in .env."
-        return "Gemini could not complete the request. Check its API key, model setting and network connection."
+            return f"The configured AI model ({model_name}) was not found. Check the model setting in .env."
+        return "The AI model could not complete the request. Check its API key, model setting and network connection."
     return "Ollama could not complete the request. Check the Ollama server, selected model and connection settings."
 
 
@@ -504,7 +603,7 @@ def generate_air_quality_answer(
     try:
         if provider == "ollama":
             model_name = os.getenv("OLLAMA_MODEL", "gpt-oss:20b").strip()
-            return _generate_ollama_answer(prompt, share_health_details)
+            return _generate_ollama_answer(prompt, share_health_details, is_self_profile(profile))
         if provider == "gemini":
             model_name = os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip()
             return _generate_gemini_answer(prompt, model_name)

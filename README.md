@@ -5,13 +5,16 @@ UtilityForge is a local web application with a dedicated HTML/CSS/JavaScript fro
 ## Included features
 
 - Username/password registration and sign-in with persistent server-validated sessions.
+- Password reset through a recovery question set at signup or in Settings; one answer attempt session is valid for 15 minutes.
 - Encrypted family profile details, including age, gender, location and optional health notes.
 - Worldwide city search using Open-Meteo geocoding.
 - One-time browser location permission from the Dashboard, Air Quality Monitor and AI Assistant.
 - Last selected location and last successful public AQI response cached in the browser for page refreshes. Fresh data is requested after the saved reading is restored.
 - Global model-based current air-quality estimate and hourly outlook, using the US AQI scale.
+- Automatic air-quality refresh every 5 minutes with a live countdown in the topbar.
+- Optional hourly browser notifications with AI-generated guidance on going outdoors, masks and home precautions.
 - Clear severity styling for good, elevated and unhealthy model estimates.
-- Gemini question answering with a labelled local fallback when Gemini is unavailable.
+- AI question answering from the provider you configure, with a labelled local fallback when the model is unavailable.
 - Daily routine and lower-emission travel suggestions.
 - Indoor and car readings entered from the user's own monitor or purifier display, with a local history.
 - Optional read-only Home Assistant connection for supported PM2.5, PM10 and device-AQI sensor entities.
@@ -27,7 +30,7 @@ Indoor or vehicle air quality is not inferred from outdoor AQI. UtilityForge can
 
 - Python 3.12 or 3.13 recommended
 - macOS, Windows, or Linux
-- Internet access for Open-Meteo and Gemini services
+- Internet access for Open-Meteo and, if you choose a cloud AI provider, that provider's service. Local models need no external AI service.
 
 ## macOS setup
 
@@ -63,7 +66,7 @@ Create local settings (this creates an encryption key only if one does not alrea
 python setup_env.py
 ```
 
-Open `.env` in a text editor and add your Gemini key as `GEMINI_API_KEY`. No Open-Meteo API key is required for the air-quality model lookup. Home Assistant settings are optional and only needed when you have compatible indoor or vehicle sensors exposed through Home Assistant.
+Open `.env` in a text editor and choose your AI provider with `LLM_PROVIDER` (`ollama` by default, or `gemini` for a cloud model). A cloud provider needs its API key (`GEMINI_API_KEY` for Gemini, `OLLAMA_API_KEY` for Ollama Cloud); a local Ollama server needs no key. No Open-Meteo API key is required for the air-quality model lookup. Home Assistant settings are optional and only needed when you have compatible indoor or vehicle sensors exposed through Home Assistant. Password recovery uses a question and answer saved with the account; no email address or SMTP service is required.
 
 Start the application:
 
@@ -114,7 +117,7 @@ Then open `http://127.0.0.1:8000` in your browser.
 5. Preserve the original `APP_ENCRYPTION_KEY`. Do not generate a new key for an existing encrypted database.
 6. Install this project's requirements in its own virtual environment and start with `python run_app.py`.
 
-The database initializer adds any missing tables without replacing existing user or family-profile records. The new `indoor_readings` table is created automatically.
+The database initializer adds any missing tables and columns without replacing existing user or family-profile records. The `indoor_readings`, `notifications`, and `password_reset_tokens` tables and the account `email` column are created automatically.
 
 ## Location selection and refresh behaviour
 
@@ -124,7 +127,16 @@ The database initializer adds any missing tables without replacing existing user
 - Selecting a city stores that city selection in the same browser storage and follows the same restore-and-refresh behaviour.
 - Use **Settings → Clear saved location** to remove the location and its cached reading from that browser. This does not remove the saved household city.
 - Use the same browser origin consistently (for example, always `http://127.0.0.1:8000`). Browsers treat `localhost` and `127.0.0.1` as different storage origins.
-- This is a user-selected saved location, not continuous tracking. The app does not poll GPS in the background.
+- This is a user-selected saved location, not continuous tracking. The app refreshes the public model estimate every 5 minutes using that saved location; it does not poll GPS in the background.
+
+## Password reset
+
+1. On the sign-in page, select **Forgot your password?** The option stays visible even after a wrong-password error.
+2. Enter your username and select **Continue**. UtilityForge shows that account's recovery question.
+3. Enter the answer, choose and confirm a new password, then select **Set new password**.
+4. The recovery session expires after 15 minutes and cannot be reused. All existing sign-in sessions for that account are ended when the password changes.
+
+New accounts set a recovery question and answer during registration. Existing accounts can add or update theirs under **Settings & Privacy → Recovery question**. The answer is stored as a salted hash, not plain text, and matching ignores case and extra spaces. If an older account has no recovery question, sign in with the current password and add one before you need it.
 
 ## Indoor and vehicle readings
 
@@ -156,7 +168,11 @@ This does not directly connect to every purifier brand. Device compatibility dep
 
 ## AI assistant and privacy
 
-The question and public air-quality context are sent to the Gemini API when Gemini is configured. A selected family member's age and optional health notes are included only when the user ticks the separate sharing checkbox for that question. Do not enter medical record numbers or other highly sensitive information.
+The AI Assistant uses your current browser location by default when you open the chat. If location permission is not available, it falls back to the selected profile's household city. To ask about another place, mention the city in the question itself (for example, "What should I check in Gurugram tomorrow morning?"), and the assistant will look up that city for the answer.
+
+The question and public air-quality context are sent to an AI model for monitoring and analysis when a cloud AI provider is configured; with local Ollama they stay on this computer. The selected profile's age and optional health notes are included only when the user ticks the separate sharing checkbox for that question. Do not enter medical record numbers or other highly sensitive information.
+
+Hourly notifications use the same AI provider to summarise the air-quality data already being fetched for the selected location. They are delivered by the browser while the UtilityForge tab is open, after you grant notification permission. Health notes are never included in notifications. Closing the tab stops them; this local prototype does not use a background push service.
 
 Family profile details are encrypted locally before storage. Passwords are stored as salted scrypt hashes. The application is a local prototype, not a medical device or a production enterprise identity platform. It does not provide medical diagnosis or treatment. Do not expose the development server directly to the public internet.
 
@@ -171,7 +187,7 @@ Family profile details are encrypted locally before storage. Passwords are store
 - No model data is returned: check internet access and retry. The app does not invent an AQI value.
 - Indoor history is empty: a manual reading must be entered and saved, or a Home Assistant sensor map must be configured.
 - Home Assistant is not connected: confirm its URL is reachable from the computer running UtilityForge, the long-lived token is correct, and each mapped entity ID exists and has a numeric state.
-- Gemini returns a temporary availability error: the backend retries briefly and then provides a clearly labelled local fallback answer.
+- The AI model returns a temporary availability error: the backend retries briefly and then provides a clearly labelled local fallback answer.
 
 ## Project structure
 

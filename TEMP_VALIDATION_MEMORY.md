@@ -45,20 +45,23 @@ No secrets are recorded here; only configuration key names and observable behavi
 ## 4. API surface (`backend.py`)
 
 Public: `GET /`, `GET /api/health`, `GET /api/status`.
-Auth: `POST /api/auth/register`, `/api/auth/login`, `/api/auth/logout`; `GET /api/me`.
+Auth: `POST /api/auth/register`, `/api/auth/login`, `/api/auth/logout`, `/api/auth/recovery-question`, `/api/auth/reset-password`; `POST /api/account/recovery-question`; `GET /api/me`.
 Profiles: `GET/POST /api/profiles`, `PUT/DELETE /api/profiles/{id}`.
 Air: `POST /api/air-quality`, `POST /api/air-quality/coordinates` (GPS used once, not stored server-side).
 Assistant/planning: `POST /api/chat`, `POST /api/daily-plan`.
 Indoor: `GET /api/indoor-guidance`, `GET/POST /api/indoor-readings`, `GET /api/indoor-device/readings`.
+Notifications: `GET /api/notifications`, `POST /api/notifications/check`, `/api/notifications/read-all`, `/api/notifications/{id}/read`; `GET /sw.js`.
 Info: `GET /api/settings-summary`.
 
 ## 5. Data model (`database.py`)
 
-- `users(id, username UNIQUE, display_name, password_salt, password_hash, created_at)`
+- `users(id, username UNIQUE, display_name, password_salt, password_hash, recovery_question, recovery_answer_salt, recovery_answer_hash, created_at)`
 - `family_profiles(id, owner_user_id FK, member_name, encrypted_details, is_primary, created_at)`
 - `auth_sessions(id, owner_user_id FK, token_hash UNIQUE, expires_at, created_at)`
 - `indoor_readings(id, owner_user_id FK, location_name, location_type, pm25, pm10, device_aqi, source_label, notes, recorded_at)`
-- Indices on session hash/expiry and indoor owner/time. Account creation also inserts the primary profile.
+- `notifications(id, owner_user_id FK, title, body, aqi, category, location_label, provider, is_read, created_at)`
+- `password_reset_tokens(id, owner_user_id FK, token_hash UNIQUE, expires_at, used_at, created_at)`
+- Indices on session hash/expiry, indoor owner/time, notification owner/time, and reset token/expiry. Account creation also inserts the primary profile.
 
 ## 6. Key service behaviour
 

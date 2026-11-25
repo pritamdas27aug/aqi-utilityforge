@@ -28,6 +28,10 @@ def main() -> None:
     values.setdefault("HOME_ASSISTANT_URL", "")
     values.setdefault("HOME_ASSISTANT_TOKEN", "")
     values.setdefault("HOME_ASSISTANT_SENSOR_MAP", "")
+    values.setdefault("LLM_PROVIDER", "ollama")
+    values.setdefault("OLLAMA_BASE_URL", "http://127.0.0.1:11434")
+    values.setdefault("OLLAMA_MODEL", "gpt-oss:20b")
+    values.setdefault("OLLAMA_API_KEY", "")
     values.setdefault("GEMINI_API_KEY", "")
     values.setdefault("GEMINI_MODEL", "gemini-3.8-flash")
     values.setdefault("COOKIE_SECURE", "false")
@@ -39,7 +43,9 @@ def main() -> None:
     print(f"Settings file: {env_file}")
     print("Open-Meteo/CAMS air-quality estimates work without an API key.")
     print("Home Assistant settings are optional and only needed for connected indoor/vehicle sensors.")
-    print("GEMINI_API_KEY enables Gemini chat; without it, the app uses a clearly labelled local fallback.")
+    print("LLM_PROVIDER selects the AI model (ollama locally, or a cloud provider with its API key).")
+    print("Without a configured cloud provider, the app uses a clearly labelled local fallback.")
+    print("Password recovery uses the question and answer you set in the app; no email service is needed.")
     print("Back up .env safely. Do not share it or change APP_ENCRYPTION_KEY after saving family profiles.")
 
 

@@ -202,6 +202,66 @@ def find_location_coordinates(city: str, state: str = "") -> dict[str, Any]:
     raise LookupError(f"Could not find {city_clean}{qualifier_text}. Try adding its state, province or country, or use the current-location button.")
 
 
+QUESTION_LOCATION_PREPOSITIONS = {
+    "in", "at", "near", "around", "for", "to", "about", "visiting", "visit", "from", "towards", "toward",
+}
+QUESTION_LOCATION_STOPWORDS = {
+    "a", "an", "the", "this", "that", "these", "those", "my", "our", "your", "their", "his", "her", "its",
+    "me", "you", "us", "them", "him", "it", "here", "there", "today", "tomorrow", "tonight", "yesterday",
+    "morning", "afternoon", "evening", "night", "week", "month", "year", "day", "days", "next", "last",
+    "what", "which", "who", "when", "where", "why", "how", "should", "would", "could", "can", "will",
+    "do", "does", "did", "is", "are", "was", "were", "be", "been", "and", "or", "but", "if", "because",
+    "while", "with", "without", "of", "during", "on", "by", "over", "under", "air", "quality", "aqi",
+    "pm", "pm2", "pm25", "pm10", "levels", "level", "data", "reading", "readings", "source", "sources",
+    "information", "details", "conditions", "condition", "family", "child", "children", "kid", "kids",
+    "member", "members", "home", "house", "room", "indoor", "outdoor", "outdoors", "exercise", "activity",
+    "activities", "commute", "commuting", "travel", "travelling", "traveling", "trip", "journey", "walk",
+    "walking", "take", "taken", "pet", "pets", "dog", "dogs", "run", "running", "school", "work", "office",
+    "check", "checking", "review", "understand", "know", "plan", "plans", "please", "thanks", "explain",
+    "mean", "like", "look", "looking", "go", "going", "good", "bad", "safe", "better", "best",
+}
+
+
+def _question_location_candidates(question: str, excluded_names: list[str] | None = None) -> list[str]:
+    tokens = re.findall(r"[A-Za-z][A-Za-z'’-]*", question or "")
+    excluded = {_normalise(name) for name in (excluded_names or []) if name}
+    candidates: list[str] = []
+    for index, token in enumerate(tokens):
+        if token.casefold() not in QUESTION_LOCATION_PREPOSITIONS:
+            continue
+        words: list[str] = []
+        for following in tokens[index + 1:index + 6]:
+            normalized = _normalise(following)
+            if (
+                normalized in QUESTION_LOCATION_PREPOSITIONS
+                or normalized in QUESTION_LOCATION_STOPWORDS
+                or normalized in excluded
+                or len(normalized) < 2
+            ):
+                break
+            words.append(following)
+            candidate = " ".join(words)
+            if len(candidate) >= 3:
+                candidates.append(candidate)
+    ordered = list(dict.fromkeys(candidates))
+    return sorted(ordered, key=len, reverse=True)
+
+
+def find_question_location(question: str, excluded_names: list[str] | None = None) -> dict[str, str] | None:
+    """Find a city mentioned in a question, accepting it only when the geocoder resolves it."""
+    for candidate in _question_location_candidates(question, excluded_names):
+        try:
+            location = find_location_coordinates(candidate)
+        except (LookupError, ValueError, RuntimeError):
+            continue
+        return {
+            "city": location.get("name") or candidate,
+            "state": location.get("state") or "",
+            "candidate": candidate,
+        }
+    return None
+
+
 def _fetch_model_for_location(location: dict[str, Any], forecast_days: int = 2) -> dict[str, Any]:
     parameters = {
         "latitude": location["latitude"],

@@ -60,8 +60,12 @@ def build_daily_routine(profile: dict[str, Any], snapshot: dict[str, Any]) -> di
             routine[0]["action"] = "Choose an indoor exercise option and check the latest local air-quality information before school or work travel."
             routine[2]["action"] = "Prefer indoor recreation rather than strenuous outdoor sports while the model estimate remains elevated."
 
+    member_name = profile.get("member_name")
+    if not member_name:
+        self_profile = bool(profile.get("is_primary")) or str(profile.get("relationship", "")).strip().casefold() == "you"
+        member_name = "You" if self_profile else "Selected household member"
     return {
-        "member": profile.get("member_name", "Selected household member"),
+        "member": member_name,
         "location": f"{snapshot.get('city', profile.get('city', ''))}, {snapshot.get('state', profile.get('state', ''))}",
         "model_aqi": aqi_value,
         "model_category": category,

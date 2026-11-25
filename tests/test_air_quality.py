@@ -92,6 +92,7 @@ def test_cams_request_uses_global_domain_and_returns_hourly_outlook(monkeypatch)
 
 
 def test_assistant_returns_data_grounded_fallback_without_gemini_key(monkeypatch):
+    monkeypatch.setenv("LLM_PROVIDER", "gemini")
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     result = assistant.generate_air_quality_answer(
         "Should I plan outdoor exercise?",
@@ -118,6 +119,7 @@ def test_gemini_temporary_503_is_retried_then_accepted(monkeypatch):
     import sys
     import types
 
+    monkeypatch.setenv("LLM_PROVIDER", "gemini")
     monkeypatch.setenv("GEMINI_API_KEY", "unit-test-key")
     monkeypatch.setenv("GEMINI_MODEL", "gemini-3.8-flash")
     monkeypatch.setattr(assistant.time, "sleep", lambda seconds: None)
@@ -217,6 +219,23 @@ def test_coordinate_validation_rejects_invalid_values():
         air_quality.fetch_model_estimate_for_coordinates(0, 181)
 
 
+def test_question_location_ignores_everyday_words_and_accepts_real_cities(monkeypatch):
+    evening = "Is it good to take a walk with my pet in the evening?"
+    travel = "I'm planning to travel to Gurugram tomorrow morning. What should I check?"
+    assert air_quality._question_location_candidates(evening) == []
+    assert "Gurugram" in air_quality._question_location_candidates(travel)
+
+    seen = []
+    def fake_lookup(city, state=""):
+        seen.append(city)
+        return {"name": city, "state": "Haryana"}
+    monkeypatch.setattr(air_quality, "find_location_coordinates", fake_lookup)
+    found = air_quality.find_question_location(travel, ["Pritam"])
+    assert found == {"city": "Gurugram", "state": "Haryana", "candidate": "Gurugram"}
+    assert seen == ["Gurugram"]
+    assert air_quality.find_question_location(evening) is None
+
+
 def test_worldwide_location_uses_global_model_only(monkeypatch):
     location = {"name": "Paris", "state": "Île-de-France", "country": "France", "latitude": 48.8566, "longitude": 2.3522, "timezone": "Europe/Paris"}
     monkeypatch.setattr(air_quality, "find_location_coordinates", lambda city, state: location)
@@ -225,3 +244,70 @@ def test_worldwide_location_uses_global_model_only(monkeypatch):
     assert result["model_status"] == "available"
     assert result["source_mode"] == "global_model_estimate"
     assert "cpcb" not in result
+
+
+def test_assistant_normalizes_how_to_check_from_xml_and_json():
+    xml_answer = (
+        "<response><how_to_check>"
+        "<item>Check the current US AQI.</item>"
+        "<item>Recheck before exercise.</item>"
+        "</how_to_check></response>"
+    )
+    assert assistant._normalize_model_output(xml_answer) == (
+        "How to check\n• Check the current US AQI.\n• Recheck before exercise."
+    )
+    json_answer = '{"how_to_check":"Check the current US AQI and recheck before exercise."}'
+    assert assistant._normalize_model_output(json_answer) == (
+        "How to check\nCheck the current US AQI and recheck before exercise."
+    )
+
+
+def test_assistant_html_list_stays_in_one_bullet_group():
+    result = assistant._normalize_model_output("<ul><li>Check the AQI.</li><li>Recheck later.</li></ul>")
+    assert result == "• Check the AQI.\n• Recheck later."
+
+
+def test_assistant_flattens_markdown_tables_and_horizontal_rules():
+    raw = (
+        "Practical steps to check before you travel\n\n"
+        "| What to do | Why it matters |\n"
+        "|------------|----------------|\n"
+        "| Re-check the model estimate close to departure. | The model is updated regularly. |\n"
+        "| Check local station data. | Station readings are more local. |\n\n"
+        "---\n\n"
+        "Remember\n"
+        "• Recheck before leaving."
+    )
+    result = assistant._normalize_model_output(raw)
+    assert "|" not in result
+    assert "---" not in result
+    assert "Practical steps to check before you travel" in result
+    assert "• What to do: Re-check the model estimate close to departure. Why it matters: The model is updated regularly." in result
+    assert "• What to do: Check local station data. Why it matters: Station readings are more local." in result
+    assert result.endswith("Remember\n• Recheck before leaving.")
+
+
+def test_assistant_prompt_marks_account_owner_as_you():
+    prompt = assistant._build_prompt(
+        "Should I go outside?",
+        {"member_name": "Pritam", "age": 30, "medical_notes": "", "is_primary": True},
+        {"city": "Delhi", "state": "Delhi", "model": MODEL_SAMPLE},
+        False,
+    )
+    assert '"selected_person"' in prompt
+    assert '"is_you": true' in prompt
+    assert 'never call them a family member' in prompt
+    assert "Do not use Markdown tables" in prompt
+    assert "selected_household_member" not in prompt
+
+
+def test_local_fallback_uses_you_for_account_owner(monkeypatch):
+    monkeypatch.setenv("LLM_PROVIDER", "unsupported-provider")
+    result = assistant.generate_air_quality_answer(
+        "Should I go outside?",
+        {"member_name": "Pritam", "age": 30, "medical_notes": "asthma", "is_primary": True},
+        {"city": "Delhi", "state": "Delhi", "model": MODEL_SAMPLE},
+        True,
+    )
+    assert "your age and health notes" in result["answer"].lower()
+    assert "this profile's" not in result["answer"].lower()

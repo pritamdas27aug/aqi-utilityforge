@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -13,6 +14,7 @@ from security import (
     decrypt_profile_details,
     encrypt_profile_details,
     hash_password,
+    hash_reset_token,
     hash_session_token,
     password_matches,
 )
@@ -95,21 +97,96 @@ def initialize_database() -> None:
             )
         """)
         connection.execute("CREATE INDEX IF NOT EXISTS idx_indoor_readings_owner_time ON indoor_readings(owner_user_id, recorded_at DESC)")
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS notifications (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                owner_user_id INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                body TEXT NOT NULL,
+                aqi REAL,
+                category TEXT NOT NULL DEFAULT '',
+                location_label TEXT NOT NULL DEFAULT '',
+                provider TEXT NOT NULL DEFAULT '',
+                is_read INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY(owner_user_id) REFERENCES users(id) ON DELETE CASCADE
+            )
+        """)
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_notifications_owner_time ON notifications(owner_user_id, created_at DESC, id DESC)")
+        # Older databases predate these account columns; add them without touching existing rows.
+        user_columns = {row["name"] for row in connection.execute("PRAGMA table_info(users)").fetchall()}
+        if "email" not in user_columns:
+            connection.execute("ALTER TABLE users ADD COLUMN email TEXT NOT NULL DEFAULT ''")
+        if "recovery_question" not in user_columns:
+            connection.execute("ALTER TABLE users ADD COLUMN recovery_question TEXT NOT NULL DEFAULT ''")
+        if "recovery_answer_salt" not in user_columns:
+            connection.execute("ALTER TABLE users ADD COLUMN recovery_answer_salt TEXT NOT NULL DEFAULT ''")
+        if "recovery_answer_hash" not in user_columns:
+            connection.execute("ALTER TABLE users ADD COLUMN recovery_answer_hash TEXT NOT NULL DEFAULT ''")
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS password_reset_tokens (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                owner_user_id INTEGER NOT NULL,
+                token_hash TEXT NOT NULL UNIQUE,
+                expires_at TEXT NOT NULL,
+                used_at TEXT,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY(owner_user_id) REFERENCES users(id) ON DELETE CASCADE
+            )
+        """)
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_password_resets_hash ON password_reset_tokens(token_hash)")
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_password_resets_expiry ON password_reset_tokens(expires_at)")
 
 
-def create_account(username: str, display_name: str, password: str, age: int, city: str, state: str, medical_notes: str) -> int:
+def _normalise_email(value: Any) -> str:
+    return re.sub(r"\s+", "", str(value or "")).strip().casefold()
+
+
+def _normalise_answer(value: Any) -> str:
+    return re.sub(r"\s+", " ", str(value or "")).strip().casefold()
+
+
+def _prepare_recovery(question: Any, answer: Any) -> tuple[str, str, str]:
+    question_clean = re.sub(r"\s+", " ", str(question or "")).strip()
+    answer_clean = _normalise_answer(answer)
+    if len(question_clean) < 5:
+        raise ValueError("Enter a recovery question of at least 5 characters.")
+    if len(answer_clean) < 2:
+        raise ValueError("Enter a recovery answer of at least 2 characters.")
+    answer_salt, answer_hash = hash_password(answer_clean)
+    return question_clean, answer_salt, answer_hash
+
+
+def create_account(
+    username: str,
+    display_name: str,
+    password: str,
+    age: int,
+    city: str,
+    state: str,
+    medical_notes: str,
+    recovery_question: str,
+    recovery_answer: str,
+    email: str = "",
+) -> int:
     username_clean = username.strip().lower()
     name_clean = display_name.strip()
+    email_clean = _normalise_email(email)
+    question_clean, answer_salt, answer_hash = _prepare_recovery(recovery_question, recovery_answer)
     if not username_clean or not name_clean:
         raise ValueError("Enter your name and a username.")
     if len(username_clean) < 3:
         raise ValueError("Your username must contain at least 3 characters.")
+    if email_clean and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email_clean):
+        raise ValueError("Enter a valid email address, or leave it blank.")
     if len(password) < 12:
         raise ValueError("Choose a password with at least 12 characters.")
     if not city.strip() or not state.strip():
         raise ValueError("Enter the city and state for your profile.")
     if not 1 <= int(age) <= 120:
         raise ValueError("Enter an age between 1 and 120.")
+    if email_clean and find_account_by_identifier(email_clean):
+        raise ValueError("That email address is already registered on this computer.")
     salt, saved_hash = hash_password(password)
     details = {
         "member_name": name_clean,
@@ -123,8 +200,8 @@ def create_account(username: str, display_name: str, password: str, age: int, ci
     try:
         with database_connection() as connection:
             cursor = connection.execute(
-                "INSERT INTO users (username, display_name, password_salt, password_hash) VALUES (?, ?, ?, ?)",
-                (username_clean, name_clean, salt, saved_hash),
+                "INSERT INTO users (username, display_name, email, password_salt, password_hash, recovery_question, recovery_answer_salt, recovery_answer_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (username_clean, name_clean, email_clean, salt, saved_hash, question_clean, answer_salt, answer_hash),
             )
             user_id = int(cursor.lastrowid)
             connection.execute(
@@ -145,6 +222,139 @@ def sign_in(username: str, password: str) -> dict[str, Any] | None:
     if row is None or not password_matches(password, row["password_salt"], row["password_hash"]):
         return None
     return {"id": int(row["id"]), "username": row["username"], "display_name": row["display_name"]}
+
+
+def find_account_by_identifier(identifier: str) -> dict[str, Any] | None:
+    """Look up an account by username or email without exposing password hashes."""
+    value = str(identifier or "").strip().casefold()
+    if not value:
+        return None
+    with database_connection() as connection:
+        row = connection.execute(
+            "SELECT id, username, display_name, email FROM users WHERE username = ? OR email = ?",
+            (value, value),
+        ).fetchone()
+    if row is None:
+        return None
+    return {
+        "id": int(row["id"]),
+        "username": row["username"],
+        "display_name": row["display_name"],
+        "email": row["email"],
+    }
+
+
+def get_user_email(user_id: int) -> str:
+    with database_connection() as connection:
+        row = connection.execute("SELECT email FROM users WHERE id = ?", (user_id,)).fetchone()
+    return str(row["email"] or "") if row else ""
+
+
+def set_user_email(user_id: int, email: str) -> str:
+    email_clean = _normalise_email(email)
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email_clean):
+        raise ValueError("Enter a valid email address.")
+    existing = find_account_by_identifier(email_clean)
+    if existing and existing["id"] != user_id:
+        raise ValueError("That email address is already registered on this computer.")
+    with database_connection() as connection:
+        connection.execute("UPDATE users SET email = ? WHERE id = ?", (email_clean, user_id))
+    return email_clean
+
+
+def get_account_recovery_question(username: str) -> dict[str, Any] | None:
+    value = str(username or "").strip().lower()
+    if not value:
+        return None
+    with database_connection() as connection:
+        row = connection.execute(
+            "SELECT id, username, recovery_question FROM users WHERE username = ? AND recovery_question != ''",
+            (value,),
+        ).fetchone()
+    if row is None:
+        return None
+    return {"id": int(row["id"]), "username": row["username"], "question": row["recovery_question"]}
+
+
+def get_user_recovery_question(user_id: int) -> str:
+    with database_connection() as connection:
+        row = connection.execute("SELECT recovery_question FROM users WHERE id = ?", (user_id,)).fetchone()
+    return str(row["recovery_question"] or "") if row else ""
+
+
+def set_user_recovery_question(user_id: int, question: str, answer: str) -> str:
+    question_clean, answer_salt, answer_hash = _prepare_recovery(question, answer)
+    with database_connection() as connection:
+        connection.execute(
+            "UPDATE users SET recovery_question = ?, recovery_answer_salt = ?, recovery_answer_hash = ? WHERE id = ?",
+            (question_clean, answer_salt, answer_hash, user_id),
+        )
+    return question_clean
+
+
+def verify_recovery_answer(user_id: int, answer: str) -> bool:
+    with database_connection() as connection:
+        row = connection.execute(
+            "SELECT recovery_answer_salt, recovery_answer_hash FROM users WHERE id = ?",
+            (user_id,),
+        ).fetchone()
+    if row is None or not row["recovery_answer_salt"] or not row["recovery_answer_hash"]:
+        return False
+    return password_matches(_normalise_answer(answer), row["recovery_answer_salt"], row["recovery_answer_hash"])
+
+
+def get_password_reset_owner(token: str) -> int | None:
+    """Return the account for a valid reset session without consuming it."""
+    now = datetime.now(timezone.utc).isoformat()
+    with database_connection() as connection:
+        row = connection.execute(
+            "SELECT owner_user_id FROM password_reset_tokens WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?",
+            (hash_reset_token(token), now),
+        ).fetchone()
+    return int(row["owner_user_id"]) if row else None
+
+
+def create_password_reset(user_id: int, token: str, expires_at: datetime) -> None:
+    with database_connection() as connection:
+        connection.execute("DELETE FROM password_reset_tokens WHERE expires_at <= ?", (datetime.now(timezone.utc).isoformat(),))
+        connection.execute(
+            "INSERT INTO password_reset_tokens (owner_user_id, token_hash, expires_at) VALUES (?, ?, ?)",
+            (user_id, hash_reset_token(token), expires_at.isoformat()),
+        )
+
+
+def consume_password_reset(token: str) -> int | None:
+    """Return the account id for a valid, unused token and consume it atomically."""
+    token_hash = hash_reset_token(token)
+    now = datetime.now(timezone.utc).isoformat()
+    with database_connection() as connection:
+        row = connection.execute(
+            """SELECT id, owner_user_id FROM password_reset_tokens
+               WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?""",
+            (token_hash, now),
+        ).fetchone()
+        if row is None:
+            return None
+        updated = connection.execute(
+            "UPDATE password_reset_tokens SET used_at = ? WHERE id = ? AND used_at IS NULL",
+            (now, row["id"]),
+        )
+        if updated.rowcount != 1:
+            return None
+        return int(row["owner_user_id"])
+
+
+def set_user_password(user_id: int, password: str) -> None:
+    if len(password) < 12:
+        raise ValueError("Choose a password with at least 12 characters.")
+    salt, saved_hash = hash_password(password)
+    with database_connection() as connection:
+        connection.execute(
+            "UPDATE users SET password_salt = ?, password_hash = ? WHERE id = ?",
+            (salt, saved_hash, user_id),
+        )
+        # A password change invalidates every existing sign-in session.
+        connection.execute("DELETE FROM auth_sessions WHERE owner_user_id = ?", (user_id,))
 
 
 def create_auth_session(user_id: int, remember_me: bool = True) -> tuple[str, datetime]:
@@ -289,3 +499,56 @@ def remove_family_profile(owner_user_id: int, profile_id: int) -> bool:
             (profile_id, owner_user_id),
         )
         return cursor.rowcount > 0
+
+
+def add_notification(
+    owner_user_id: int,
+    title: str,
+    body: str,
+    aqi: float | None = None,
+    category: str = "",
+    location_label: str = "",
+    provider: str = "",
+) -> int:
+    if not title.strip() or not body.strip():
+        raise ValueError("A notification needs a title and a message.")
+    with database_connection() as connection:
+        cursor = connection.execute(
+            """INSERT INTO notifications
+               (owner_user_id, title, body, aqi, category, location_label, provider)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (owner_user_id, title.strip(), body.strip(), aqi, category.strip(), location_label.strip(), provider.strip()),
+        )
+        return int(cursor.lastrowid)
+
+
+def get_notifications(owner_user_id: int, limit: int = 20) -> list[dict[str, Any]]:
+    with database_connection() as connection:
+        rows = connection.execute(
+            """SELECT id, title, body, aqi, category, location_label, provider, is_read, created_at
+               FROM notifications WHERE owner_user_id = ?
+               ORDER BY created_at DESC, id DESC LIMIT ?""",
+            (owner_user_id, max(1, min(limit, 100))),
+        ).fetchall()
+    return [
+        {**dict(row), "is_read": bool(row["is_read"])}
+        for row in rows
+    ]
+
+
+def mark_notification_read(owner_user_id: int, notification_id: int) -> bool:
+    with database_connection() as connection:
+        cursor = connection.execute(
+            "UPDATE notifications SET is_read = 1 WHERE id = ? AND owner_user_id = ?",
+            (notification_id, owner_user_id),
+        )
+        return cursor.rowcount > 0
+
+
+def mark_all_notifications_read(owner_user_id: int) -> int:
+    with database_connection() as connection:
+        cursor = connection.execute(
+            "UPDATE notifications SET is_read = 1 WHERE owner_user_id = ? AND is_read = 0",
+            (owner_user_id,),
+        )
+        return int(cursor.rowcount)

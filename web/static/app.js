@@ -7,13 +7,31 @@ const state = {
   snapshotLocation: '',
   snapshotLocationLabel: '',
   currentCoordinates: null,
+  chatLocationRequested: false,
   locationSelection: null,
   snapshotIsCached: false,
+  autoRefreshTimer: null,
+  countdownTimer: null,
+  nextRefreshAt: null,
+  autoRefreshBusy: false,
+  silentRefresh: false,
+  notifications: [],
+  notificationsEnabled: false,
+  notificationTimer: null,
+  notificationBusy: false,
   chat: [],
   room: 'Living room',
   plannerResult: null,
   plannerChecks: new Set(),
+  topbarStatus: 'Checking air data',
+  topbarTone: 'neutral',
+  topbarBusy: false,
+  topbarMeta: '',
 };
+const AUTO_REFRESH_MS = 5 * 60 * 1000;
+const NOTIFICATION_INTERVAL_MS = 60 * 60 * 1000;
+const notificationStorageKey = () => `utilityforge:notifications:v1:${state.user?.id ?? 'anon'}`;
+let signingOut = false;
 
 const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
@@ -83,17 +101,52 @@ function clearAuthMessage() {
 
 function setAuthTab(tab) {
   const isLogin = tab === 'login';
-  $('#login-tab').classList.toggle('active', isLogin);
-  $('#register-tab').classList.toggle('active', !isLogin);
-  $('#login-tab').setAttribute('aria-selected', String(isLogin));
-  $('#register-tab').setAttribute('aria-selected', String(!isLogin));
+  const isForgot = tab === 'forgot';
+  const isReset = tab === 'reset';
+  const isRegister = tab === 'register';
+  const loginTabActive = isLogin || isForgot || isReset;
+  $('#login-tab').classList.toggle('active', loginTabActive);
+  $('#register-tab').classList.toggle('active', isRegister);
+  $('#login-tab').setAttribute('aria-selected', String(loginTabActive));
+  $('#register-tab').setAttribute('aria-selected', String(isRegister));
   $('#login-form').classList.toggle('hidden', !isLogin);
-  $('#register-form').classList.toggle('hidden', isLogin);
-  $('#auth-title').textContent = isLogin ? 'Welcome back' : 'Create your household account';
-  $('#auth-subtitle').textContent = isLogin
-    ? 'Sign in to continue to your household dashboard.'
-    : 'Set up your profile first. You can add family members later.';
+  $('#forgot-password-form').classList.toggle('hidden', !isForgot);
+  $('#reset-password-form').classList.toggle('hidden', !isReset);
+  $('#register-form').classList.toggle('hidden', !isRegister);
+  $('#auth-title').textContent = isForgot ? 'Recover your password' : isReset ? 'Answer your recovery question' : isLogin ? 'Welcome back' : 'Create your household account';
+  $('#auth-subtitle').textContent = isForgot
+    ? 'Enter your username to see your recovery question.'
+    : isReset
+      ? 'Answer correctly, then choose a strong new password.'
+      : isLogin
+        ? 'Sign in to continue to your household dashboard.'
+        : 'Set up your profile first. You can add family members later.';
   clearAuthMessage();
+  if (!isReset) {
+    const questionBox = $('#reset-question');
+    if (questionBox) {
+      questionBox.textContent = '';
+      questionBox.classList.add('hidden');
+    }
+    const tokenInput = $('#reset-token');
+    if (tokenInput) tokenInput.value = '';
+  }
+}
+
+function clearAuthForms() {
+  ['#login-form', '#forgot-password-form', '#reset-password-form', '#register-form'].forEach(selector => $(selector)?.reset());
+  const tokenInput = $('#reset-token');
+  if (tokenInput) tokenInput.value = '';
+  const questionBox = $('#reset-question');
+  if (questionBox) {
+    questionBox.textContent = '';
+    questionBox.classList.add('hidden');
+  }
+  $$('[data-toggle-password]').forEach(button => {
+    const input = document.getElementById(button.dataset.togglePassword);
+    if (input) input.type = 'password';
+    button.textContent = 'Show password';
+  });
 }
 
 function showApp() {
@@ -102,10 +155,13 @@ function showApp() {
   $('#sidebar-user-name').textContent = state.user.display_name;
   $('#sidebar-avatar').textContent = (state.user.display_name || 'U').trim().slice(0, 1).toUpperCase();
   renderProfileSelector();
+  closeAccountMenu();
   navigate(state.activePage, false);
 }
 
 function showAuth() {
+  closeMobileNav();
+  closeAccountMenu();
   $('#app-shell').classList.add('hidden');
   $('#auth-screen').classList.remove('hidden');
   setAuthTab('login');
@@ -115,18 +171,209 @@ function activeProfile() {
   return state.profiles.find(profile => profile.id === Number(state.activeProfileId)) || state.profiles[0] || null;
 }
 
-function renderProfileSelector() {
-  const select = $('#active-profile-select');
-  if (!select) return;
-  select.innerHTML = state.profiles.map(profile =>
-    `<option value="${profile.id}">${escapeHtml(profile.member_name)} · ${escapeHtml(profile.relationship || 'Family')}</option>`
-  ).join('');
-  if (state.activeProfileId) select.value = String(state.activeProfileId);
-  const profile = activeProfile();
-  $('#topbar-location-label').textContent = state.snapshotLocationLabel || (profile ? `${profile.city}, ${profile.state}` : 'Set your household location');
+function isSelfProfile(profile = activeProfile()) {
+  return Boolean(profile && (profile.is_primary || String(profile.relationship || '').trim().toLowerCase() === 'you'));
+}
+
+function profileRelationship(profile) {
+  if (isSelfProfile(profile)) return 'You';
+  return profile?.relationship || 'Family member';
+}
+
+function selectedChatProfile() {
+  const selectedId = Number($('#chat-profile')?.value);
+  return state.profiles.find(item => item.id === selectedId) || activeProfile();
+}
+
+function chatOutdoorPrompt(profile) {
+  if (isSelfProfile(profile)) return 'Should I play outdoors today? What information should I review first?';
+  return `For ${profile?.member_name || 'the selected person'}, should they play outdoors today? What information should I review first?`;
+}
+
+function chatOutdoorLabel(profile) {
+  return isSelfProfile(profile) ? 'Should I play outdoors?' : 'Should they play outdoors?';
+}
+
+function chatPrivacyOwner(profile) {
+  if (isSelfProfile(profile)) return 'Your';
+  return profile?.member_name ? `${profile.member_name}’s` : "The selected family member's";
+}
+
+function chatConsentText(profile) {
+  const owner = isSelfProfile(profile)
+    ? 'your'
+    : `${profile?.member_name || 'the selected family member'}’s`;
+  return `For this answer only, share ${owner} age and optional health notes with the AI model to tailor the general information. This does not provide a diagnosis.`;
+}
+
+function updateChatIdentityCopy() {
+  const profile = selectedChatProfile();
+  const selfSelected = isSelfProfile(profile);
+  const setText = (selector, text) => {
+    const node = $(selector);
+    if (node) node.textContent = text;
+  };
+  setText('#chat-profile-label', selfSelected ? 'You' : 'Family member');
+  setText(
+    '#chat-privacy-owner',
+    `${chatPrivacyOwner(profile)} age and health notes are included only when you explicitly select the sharing option for this question.`,
+  );
+  const outdoor = $('#chat-outdoor-shortcut');
+  if (outdoor) {
+    outdoor.dataset.prompt = chatOutdoorPrompt(profile);
+    outdoor.textContent = chatOutdoorLabel(profile);
+  }
+  setText('#chat-consent-text', chatConsentText(profile));
+}
+
+const PAGE_LABELS = {
+  overview: 'Overview', chat: 'Ask UtilityForge AI', 'air-quality': 'Air Quality Monitor',
+  destination: 'Destination Checker', planner: 'Daily Planner', indoor: 'Indoor Air Quality',
+  family: 'Family Members', notifications: 'Notifications', settings: 'Settings & Privacy',
+};
+
+function renderTopbar() {
+  const context = $('#topbar-page-context');
+  if (context) context.textContent = PAGE_LABELS[state.activePage] || 'Overview';
+
+  const statusText = state.topbarStatus || 'No air data yet';
+  const compact = isCompactLayout();
+  const metaText = compact ? statusText : (state.topbarMeta || '');
+  const label = state.snapshotLocationLabel || 'Set your location';
+  const labelNode = $('#topbar-location-label');
+  if (labelNode) {
+    labelNode.textContent = label;
+    labelNode.title = label;
+  }
+  const chip = $('#topbar-location-button');
+  if (chip) {
+    chip.classList.toggle('is-empty', !state.snapshotLocationLabel);
+    chip.classList.toggle('is-busy', Boolean(state.topbarBusy));
+    chip.setAttribute('aria-busy', String(Boolean(state.topbarBusy)));
+    chip.setAttribute('aria-label', `Choose a location. ${label}${metaText ? `, ${metaText}` : ''}`);
+  }
+  const meta = $('#topbar-location-meta');
+  if (meta) meta.textContent = metaText;
+
+  const status = $('#aqi-status');
+  if (status) {
+    status.dataset.tone = state.topbarTone || 'neutral';
+    status.setAttribute('aria-label', statusText);
+  }
+  const statusLabel = $('#aqi-status-label');
+  if (statusLabel) statusLabel.textContent = statusText;
+  const countdown = $('#aqi-refresh-countdown');
+  if (countdown) {
+    const text = refreshCountdownText();
+    countdown.textContent = text;
+    countdown.hidden = !text;
+  }
+
   const userName = state.user?.display_name || 'User';
   if ($('#topbar-user-name')) $('#topbar-user-name').textContent = userName;
   if ($('#topbar-user-avatar')) $('#topbar-user-avatar').textContent = userName.trim().slice(0, 1).toUpperCase();
+  if ($('#account-display-name')) $('#account-display-name').textContent = userName;
+}
+
+function setTopbarState({ status, tone, busy, meta } = {}) {
+  if (status !== undefined) state.topbarStatus = status;
+  if (tone !== undefined) state.topbarTone = tone;
+  if (busy !== undefined) state.topbarBusy = busy;
+  if (meta !== undefined) state.topbarMeta = meta;
+  renderTopbar();
+}
+
+function snapshotStatus(snapshot) {
+  const current = snapshot?.model?.current || {};
+  const aqi = current.us_aqi;
+  const match = String(current.time || '').match(/T(\d{2}:\d{2})/);
+  if (state.snapshotIsCached) return { status: 'Saved · updating', tone: 'warn', busy: false };
+  return {
+    status: aqi === null || aqi === undefined ? 'No model AQI returned' : `Updated${match ? ` ${match[1]}` : ''}`,
+    tone: snapshot?.model?.current_tone || 'neutral',
+    busy: false,
+  };
+}
+
+function locationMeta() {
+  if (state.locationSelection?.mode === 'coordinates') return 'Device location';
+  if (state.locationSelection?.mode === 'city') return 'Search result';
+  return '';
+}
+
+function formatCountdown(milliseconds) {
+  const total = Math.max(0, Math.ceil(milliseconds / 1000));
+  return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`;
+}
+
+function refreshCountdownText() {
+  if (state.autoRefreshBusy) return 'updating…';
+  if (!state.nextRefreshAt) return '';
+  return `next update in ${formatCountdown(state.nextRefreshAt - Date.now())}`;
+}
+
+function updateRefreshCountdown() {
+  const countdown = $('#aqi-refresh-countdown');
+  if (!countdown) return;
+  const text = refreshCountdownText();
+  countdown.textContent = text;
+  countdown.hidden = !text;
+  countdown.title = `Air quality refreshes automatically every 5 minutes${text ? `. ${text}` : ''}.`;
+  const status = $('#aqi-status');
+  if (status) status.setAttribute('aria-label', `${state.topbarStatus || 'No air data yet'}${text ? `. ${text}` : ''}`);
+}
+
+function noteAutoRefresh() {
+  state.nextRefreshAt = Date.now() + AUTO_REFRESH_MS;
+  updateRefreshCountdown();
+}
+
+function ensureAutoRefresh() {
+  if (state.autoRefreshTimer) return;
+  noteAutoRefresh();
+  state.countdownTimer = window.setInterval(updateRefreshCountdown, 1000);
+  state.autoRefreshTimer = window.setInterval(runAutoRefresh, AUTO_REFRESH_MS);
+}
+
+function stopAutoRefresh() {
+  if (state.autoRefreshTimer) window.clearInterval(state.autoRefreshTimer);
+  if (state.countdownTimer) window.clearInterval(state.countdownTimer);
+  state.autoRefreshTimer = null;
+  state.countdownTimer = null;
+  state.nextRefreshAt = null;
+  state.autoRefreshBusy = false;
+  updateRefreshCountdown();
+}
+
+async function runAutoRefresh() {
+  if (state.autoRefreshBusy) return;
+  state.autoRefreshBusy = true;
+  updateRefreshCountdown();
+  try {
+    await refreshSelectedAirQuality({ quiet: true });
+  } catch (_error) {
+    // The load function already marked the topbar as failed; keep the saved reading visible.
+  } finally {
+    state.autoRefreshBusy = false;
+    noteAutoRefresh();
+  }
+}
+
+function renderProfileSelector() {
+  const select = $('#active-profile-select');
+  if (!select) return;
+  select.setAttribute('aria-label', 'Guidance for: select a household profile');
+  select.innerHTML = state.profiles.map(profile =>
+    `<option value="${profile.id}">${escapeHtml(profile.member_name)} · ${escapeHtml(isSelfProfile(profile) ? 'You' : (profile.relationship || 'Family'))}</option>`
+  ).join('');
+  if (state.activeProfileId) select.value = String(state.activeProfileId);
+  if (!state.profiles.length) {
+    select.innerHTML = '<option value="" disabled>No family profiles available</option>';
+    select.disabled = true;
+  } else {
+    select.disabled = false;
+  }
+  renderTopbar();
 }
 
 async function loadProfiles() {
@@ -208,6 +455,7 @@ function clearSavedLocation() {
   state.snapshotIsCached = false;
   state.snapshotLocation = '';
   state.snapshotLocationLabel = '';
+  setTopbarState({ status: 'No air data yet', tone: 'neutral', busy: false, meta: '' });
   renderProfileSelector();
   renderCurrentPage();
   toast('Saved device location cleared. Your household city remains available.', 'success');
@@ -236,28 +484,47 @@ async function startSignedInSession(user) {
   await loadProfiles();
   // Restore the last successful result before the background refresh begins.
   restoreCachedLocationState();
+  if (state.snapshot) {
+    setTopbarState({ ...snapshotStatus(state.snapshot), meta: locationMeta(), busy: true });
+  } else {
+    setTopbarState({ status: 'Checking air data', tone: 'neutral', busy: true, meta: '' });
+  }
   showApp();
   try {
     await restorePreferredLocation();
   } catch (error) {
     if (state.snapshot) {
+      setTopbarState({ status: 'Saved · refresh failed', tone: 'bad', busy: false, meta: 'Last saved' });
       toast(`Showing your last saved air-quality result. The latest refresh failed: ${error.message}`, 'warning');
       renderCurrentPage();
     } else {
+      setTopbarState({ status: 'Refresh failed', tone: 'bad', busy: false, meta: '' });
       toast(`Location refresh failed: ${error.message}. Showing your household city instead.`, 'warning');
       const profile = activeProfile();
       if (profile) loadSnapshot(profile.city, profile.state, { quiet: true, persist: false }).catch(() => {});
     }
   }
+  ensureAutoRefresh();
 }
 
 async function boot() {
   try {
     const result = await api('/api/me');
     await startSignedInSession(result.user);
+    restoreNotificationPreference();
+    await registerNotificationWorker();
+    if (state.notificationsEnabled) startHourlyNotifications();
+    const requestedPage = new URLSearchParams(window.location.search).get('page');
+    if (requestedPage && PAGE_LABELS[requestedPage]) navigate(requestedPage);
   } catch (_error) {
     showAuth();
   }
+}
+
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.addEventListener('message', event => {
+    if (event.data?.type === 'utilityforge:open-notifications' && state.user) navigate('notifications');
+  });
 }
 
 $('#login-tab').addEventListener('click', () => setAuthTab('login'));
@@ -296,6 +563,75 @@ $('#login-form').addEventListener('submit', async event => {
   }
 });
 
+$('#forgot-password-link')?.addEventListener('click', () => {
+  setAuthTab('forgot');
+  $('#forgot-username')?.focus();
+});
+$('#forgot-back')?.addEventListener('click', () => setAuthTab('login'));
+$('#reset-back')?.addEventListener('click', () => setAuthTab('login'));
+
+$('#forgot-password-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  clearAuthMessage();
+  const formElement = event.currentTarget;
+  const button = $('button[type="submit"]', formElement);
+  const username = new FormData(formElement).get('username');
+  setBusy(button, true, 'Finding question');
+  try {
+    const result = await api('/api/auth/recovery-question', {
+      method: 'POST',
+      body: JSON.stringify({ username }),
+    });
+    formElement.reset();
+    $('#reset-token').value = result.reset_token;
+    const questionBox = $('#reset-question');
+    if (questionBox) {
+      questionBox.textContent = `Recovery question: ${result.question}`;
+      questionBox.classList.remove('hidden');
+    }
+    setAuthTab('reset');
+    showAuthMessage(result.message, true);
+    $('#reset-answer')?.focus();
+  } catch (error) {
+    showAuthMessage(error.message);
+  } finally {
+    setBusy(button, false);
+  }
+});
+
+$('#reset-password-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  clearAuthMessage();
+  const button = $('button[type="submit"]', event.currentTarget);
+  const form = new FormData(event.currentTarget);
+  const password = String(form.get('password') || '');
+  const answer = String(form.get('answer') || '');
+  const token = String($('#reset-token')?.value || '');
+  if (password !== String(form.get('confirm_password') || '')) {
+    showAuthMessage('The passwords do not match. Please check both fields.');
+    return;
+  }
+  if (!token) {
+    showAuthMessage('This reset session is missing. Return to sign in and try again.');
+    return;
+  }
+  setBusy(button, true, 'Saving password');
+  try {
+    const result = await api('/api/auth/reset-password', {
+      method: 'POST',
+      body: JSON.stringify({ token, answer, password, confirm_password: form.get('confirm_password') }),
+    });
+    clearAuthForms();
+    setAuthTab('login');
+    showAuthMessage(result.message, true);
+    $('#login-username')?.focus();
+  } catch (error) {
+    showAuthMessage(error.message);
+  } finally {
+    setBusy(button?.isConnected ? button : null, false);
+  }
+});
+
 $('#register-form').addEventListener('submit', async event => {
   event.preventDefault();
   clearAuthMessage();
@@ -315,6 +651,7 @@ $('#register-form').addEventListener('submit', async event => {
         password, confirm_password: form.get('confirm_password'),
         age: Number(form.get('age')), city: form.get('city'), state: form.get('state'),
         medical_notes: form.get('medical_notes'),
+        recovery_question: form.get('recovery_question'), recovery_answer: form.get('recovery_answer'),
       }),
     });
     await startSignedInSession(result.user);
@@ -327,8 +664,13 @@ $('#register-form').addEventListener('submit', async event => {
 });
 
 async function signOut() {
+  if (signingOut) return;
+  signingOut = true;
+  closeAccountMenu();
   try { await api('/api/auth/logout', { method: 'POST', body: '{}' }); }
   catch (error) { toast(error.message, 'error'); }
+  stopAutoRefresh();
+  stopHourlyNotifications();
   state.user = null;
   state.profiles = [];
   state.activeProfileId = null;
@@ -336,30 +678,62 @@ async function signOut() {
   state.snapshotIsCached = false;
   state.snapshotLocation = '';
   state.snapshotLocationLabel = '';
+  state.topbarStatus = 'No air data yet';
+  state.topbarTone = 'neutral';
+  state.topbarBusy = false;
+  state.topbarMeta = '';
   state.currentCoordinates = null;
   state.locationSelection = null;
   state.chat = [];
   state.activePage = 'overview';
+  clearAuthForms();
   showAuth();
   toast('You have signed out.', 'success');
+  signingOut = false;
+  $('#login-username')?.focus();
 }
-$('#sidebar-signout').addEventListener('click', signOut);
-$('#signout-button').addEventListener('click', signOut);
+$('#account-signout')?.addEventListener('click', signOut);
 
-$('#active-profile-select').addEventListener('change', async event => {
+function openAccountMenu() {
+  const menu = $('#account-dropdown');
+  if (!menu) return;
+  menu.hidden = false;
+  $('#account-button')?.setAttribute('aria-expanded', 'true');
+  menu.querySelector('button')?.focus();
+}
+
+function closeAccountMenu({ returnFocus = false } = {}) {
+  const menu = $('#account-dropdown');
+  if (!menu) return;
+  const wasOpen = !menu.hidden;
+  menu.hidden = true;
+  $('#account-button')?.setAttribute('aria-expanded', 'false');
+  if (returnFocus && wasOpen) $('#account-button')?.focus();
+}
+
+$('#account-button')?.addEventListener('click', () => {
+  const menu = $('#account-dropdown');
+  if (menu.hidden) openAccountMenu(); else closeAccountMenu();
+});
+$('#account-settings')?.addEventListener('click', () => {
+  closeAccountMenu();
+  navigate('settings');
+});
+$('#account-menu')?.addEventListener('focusout', event => {
+  if (!$('#account-menu').contains(event.relatedTarget)) closeAccountMenu();
+});
+document.addEventListener('click', event => {
+  if (!$('#account-menu').contains(event.target)) closeAccountMenu();
+});
+
+// Switching the guidance profile keeps the selected location so the air-quality
+// result the user chose is not silently discarded.
+$('#active-profile-select')?.addEventListener('change', event => {
   state.activeProfileId = Number(event.target.value);
-  state.snapshot = null;
-  state.snapshotLocation = '';
-  state.snapshotLocationLabel = '';
-  state.currentCoordinates = null;
-  state.locationSelection = null;
   renderProfileSelector();
   const profile = activeProfile();
-  if (profile) {
-    toast(`Showing guidance for ${profile.member_name}.`, 'info');
-    await renderCurrentPage();
-    loadSnapshot(profile.city, profile.state, { quiet: true });
-  }
+  if (profile) toast(`Viewing guidance for ${profile.member_name}.`, 'info');
+  renderCurrentPage();
 });
 
 function navigate(page, updateHash = true) {
@@ -367,20 +741,88 @@ function navigate(page, updateHash = true) {
   state.activePage = allowed.includes(page) ? page : 'overview';
   $$('.nav-link').forEach(button => button.classList.toggle('active', button.dataset.page === state.activePage || (state.activePage === 'family' && button.dataset.page === 'family')));
   if (updateHash) history.replaceState(null, '', `#${state.activePage}`);
-  $('#sidebar').classList.remove('open');
-  $('#mobile-scrim').classList.remove('visible');
+  closeMobileNav();
+  closeAccountMenu();
+  renderTopbar();
   renderCurrentPage();
 }
 
+function isCompactLayout() {
+  return window.matchMedia('(max-width: 900px)').matches;
+}
+
+function syncSidebarAccessibility() {
+  const sidebar = $('#sidebar');
+  if (!sidebar) return;
+  if (isCompactLayout() && !sidebar.classList.contains('open')) {
+    sidebar.setAttribute('inert', '');
+    sidebar.setAttribute('aria-hidden', 'true');
+  } else {
+    sidebar.removeAttribute('inert');
+    sidebar.removeAttribute('aria-hidden');
+  }
+}
+
+function openMobileNav() {
+  const sidebar = $('#sidebar');
+  if (!sidebar) return;
+  sidebar.classList.add('open');
+  $('#mobile-scrim')?.classList.add('visible');
+  syncSidebarAccessibility();
+  $('#mobile-menu')?.setAttribute('aria-expanded', 'true');
+  sidebar.querySelector('.nav-link')?.focus();
+}
+
+function closeMobileNav({ returnFocus = false } = {}) {
+  const sidebar = $('#sidebar');
+  if (!sidebar) return;
+  const wasOpen = sidebar.classList.contains('open');
+  sidebar.classList.remove('open');
+  $('#mobile-scrim')?.classList.remove('visible');
+  syncSidebarAccessibility();
+  $('#mobile-menu')?.setAttribute('aria-expanded', 'false');
+  if (returnFocus && wasOpen) $('#mobile-menu')?.focus();
+}
+
 $$('.nav-link').forEach(button => button.addEventListener('click', () => navigate(button.dataset.page)));
-$('#mobile-menu').addEventListener('click', () => {
-  $('#sidebar').classList.add('open');
-  $('#mobile-scrim').classList.add('visible');
+$('#mobile-menu')?.addEventListener('click', () => {
+  if ($('#sidebar').classList.contains('open')) closeMobileNav({ returnFocus: true });
+  else openMobileNav();
 });
-$('#mobile-scrim').addEventListener('click', () => {
-  $('#sidebar').classList.remove('open');
-  $('#mobile-scrim').classList.remove('visible');
+$('#mobile-scrim')?.addEventListener('click', () => closeMobileNav({ returnFocus: true }));
+$('#topbar-location-button')?.addEventListener('click', () => navigate('air-quality'));
+
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape') {
+    if (!$('#account-dropdown').hidden) {
+      closeAccountMenu({ returnFocus: true });
+      event.preventDefault();
+      return;
+    }
+    if ($('#sidebar').classList.contains('open')) {
+      closeMobileNav({ returnFocus: true });
+      event.preventDefault();
+    }
+    return;
+  }
+  if (event.key !== 'Tab') return;
+  const sidebar = $('#sidebar');
+  if (!sidebar?.classList.contains('open')) return;
+  const focusable = $$('a[href], button:not([disabled]), [tabindex]:not([tabindex="-1"])', sidebar);
+  if (!focusable.length) return;
+  const first = focusable[0];
+  const last = focusable[focusable.length - 1];
+  if (event.shiftKey && document.activeElement === first) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault();
+    first.focus();
+  }
 });
+
+window.addEventListener('resize', () => { syncSidebarAccessibility(); renderTopbar(); });
+syncSidebarAccessibility();
 
 function pageHeader(kicker, title, subtitle, action = '') {
   return `<div class="page-heading"><div class="page-heading-copy"><span class="eyebrow">${escapeHtml(kicker)}</span><h1>${escapeHtml(title)}</h1><p>${escapeHtml(subtitle)}</p></div>${action ? `<div class="heading-actions">${action}</div>` : ''}</div>`;
@@ -436,9 +878,11 @@ function formatSnapshotSummary(snapshot) {
 }
 
 async function loadSnapshot(city, region, options = {}) {
+  const quiet = options.quiet === true || state.silentRefresh === true;
   const key = `${city.trim().toLowerCase()}|${region.trim().toLowerCase()}`;
   if (!options.force && state.snapshot && state.snapshotLocation === key) return state.snapshot;
-  if (!options.quiet) toast(`Checking model air-quality data for ${city}, ${region}…`, 'info');
+  setTopbarState({ busy: true, status: 'Checking air data', tone: 'neutral' });
+  if (!quiet) toast(`Checking model air-quality data for ${city}, ${region}…`, 'info');
   try {
     const snapshot = await api('/api/air-quality', { method: 'POST', body: JSON.stringify({ city, state: region }) });
     const hasCurrentEstimate = snapshot?.model?.current?.us_aqi !== null && snapshot?.model?.current?.us_aqi !== undefined;
@@ -448,19 +892,21 @@ async function loadSnapshot(city, region, options = {}) {
       state.snapshotIsCached = false;
     } else {
       state.snapshotIsCached = true;
-      if (!options.quiet) toast('The latest model response had no AQI value. Keeping the last successful reading visible.', 'warning');
+      if (!quiet) toast('The latest model response had no AQI value. Keeping the last successful reading visible.', 'warning');
     }
     state.snapshotLocation = key;
     state.currentCoordinates = null;
     state.locationSelection = { mode: 'city', city: city.trim(), region: region.trim() };
     state.snapshotLocationLabel = `${city}, ${region}`.replace(/,\s*$/, '');
-    if ($('#topbar-location-label')) $('#topbar-location-label').textContent = state.snapshotLocationLabel;
+    setTopbarState({ ...snapshotStatus(state.snapshot), meta: locationMeta() });
+    noteAutoRefresh();
     if (options.persist !== false) saveLocationSelection(state.locationSelection, state.snapshot);
-    if (!options.quiet) toast('Air-quality model check completed. Review the source and timestamp.', 'success');
+    if (!quiet) toast('Air-quality model check completed. Review the source and timestamp.', 'success');
     renderCurrentPage();
     return snapshot;
   } catch (error) {
-    if (!options.quiet) toast(error.message, 'error');
+    setTopbarState({ status: state.snapshot ? 'Saved · refresh failed' : 'Refresh failed', tone: 'bad', busy: false });
+    if (!quiet) toast(error.message, 'error');
     throw error;
   }
 }
@@ -480,7 +926,7 @@ async function loadSnapshotForCoordinates(coordinates, options = {}) {
   state.locationSelection = { mode: 'coordinates', ...clean, label: options.label || 'Your saved device location' };
   state.snapshotLocation = key;
   state.snapshotLocationLabel = options.label || 'Your saved device location';
-  if ($('#topbar-location-label')) $('#topbar-location-label').textContent = state.snapshotLocationLabel;
+  setTopbarState({ busy: true, status: 'Refreshing device location', tone: 'neutral', meta: locationMeta() });
   // Save the user's explicit location choice before the network request so it survives a temporary API outage.
   if (options.persist !== false && !options.quiet) saveLocationSelection(state.locationSelection, null);
   const snapshot = await api('/api/air-quality/coordinates', { method: 'POST', body: JSON.stringify(clean) });
@@ -494,21 +940,29 @@ async function loadSnapshotForCoordinates(coordinates, options = {}) {
     if (!options.quiet) toast('The latest model response had no AQI value. Keeping the last successful reading visible.', 'warning');
   }
   if (options.persist !== false) saveLocationSelection(state.locationSelection, state.snapshot);
+  setTopbarState({ ...snapshotStatus(state.snapshot), meta: locationMeta() });
+  noteAutoRefresh();
   renderCurrentPage();
   if (!options.quiet) toast('Your saved device location has been refreshed with the latest available model data.', 'success');
   return snapshot;
 }
 
-async function refreshSelectedAirQuality() {
+async function refreshSelectedAirQuality(options = {}) {
+  const quiet = options.quiet === true;
   if (state.locationSelection?.mode === 'coordinates' && state.currentCoordinates) {
-    return loadSnapshotForCoordinates(state.currentCoordinates, { force: true, quiet: false, persist: true, label: 'Your saved device location', preserveCachedOnEmpty: true });
+    return loadSnapshotForCoordinates(state.currentCoordinates, { force: true, quiet, persist: true, label: 'Your saved device location', preserveCachedOnEmpty: true });
   }
   const selected = state.locationSelection?.mode === 'city' ? state.locationSelection : null;
   const profile = activeProfile();
   const city = selected?.city || profile?.city;
   const region = selected?.region ?? profile?.state ?? '';
   if (!city) throw new Error('Choose a city or detect your device location first.');
-  return loadSnapshot(city, region, { force: true, preserveCachedOnEmpty: true });
+  state.silentRefresh = quiet;
+  try {
+    return await loadSnapshot(city, region, { force: true, preserveCachedOnEmpty: true });
+  } finally {
+    state.silentRefresh = false;
+  }
 }
 
 function dashboardPage() {
@@ -528,7 +982,7 @@ function dashboardPage() {
     <div class="section-row"><div><h2>Quick actions</h2><p>Go directly to the tool you need.</p></div></div><div class="grid grid-4"><button class="quick-action" data-go="chat">${icon('auto_awesome')}<strong>Ask UtilityForge AI</strong><small>Ask about a place, activity or precaution.</small></button><button class="quick-action" data-go="destination">${icon('near_me')}<strong>Check destination</strong><small>Review city-level air-quality data worldwide.</small></button><button class="quick-action" data-go="planner">${icon('calendar_month')}<strong>Plan my day</strong><small>Get routine and lower-emission suggestions.</small></button><button class="quick-action" data-go="indoor">${icon('home_health')}<strong>Indoor air guide</strong><small>Explore practical room-by-room steps.</small></button></div>`;
 }
 function profileCardMini(profile) {
-  return `<article class="family-mini-card"><div class="family-mini-head"><div class="avatar">${escapeHtml(profile.member_name.slice(0,1).toUpperCase())}</div><div><strong>${escapeHtml(profile.member_name)}</strong><small>${escapeHtml(profile.relationship || 'Family member')} · ${escapeHtml(profile.age)} years</small></div></div><p>${escapeHtml(profile.city)}, ${escapeHtml(profile.state)}</p></article>`;
+  return `<article class="family-mini-card"><div class="family-mini-head"><div class="avatar">${escapeHtml(profile.member_name.slice(0,1).toUpperCase())}</div><div><strong>${escapeHtml(profile.member_name)}</strong><small>${escapeHtml(profileRelationship(profile))} · ${escapeHtml(profile.age)} years</small></div></div><p>${escapeHtml(profile.city)}, ${escapeHtml(profile.state)}</p></article>`;
 }
 
 function airQualityPage() {
@@ -629,21 +1083,282 @@ async function loadIndoorGuidance() {
 
 function chatPage() {
   const profile = activeProfile();
+  const selfSelected = isSelfProfile(profile);
+  const outdoorPrompt = chatOutdoorPrompt(profile);
   const chatLocationAction = `<button class="button button-secondary" id="use-location-chat">${icon('my_location')} ${state.currentCoordinates ? 'Refresh my location' : 'Use my location'}</button>`;
-  return `${pageHeader('UTILITYFORGE AI', 'Ask about the air around you', 'Ask about a place, an outdoor activity, commuting or practical home precautions. The assistant uses the available global model estimate and explains its limits.', chatLocationAction)}<div class="notice warning" style="margin-bottom:15px">${icon('privacy_tip')}<span>Your question and public air-quality context are sent to Google Gemini. A family member's age and health notes are included only when you explicitly select the sharing option for this question. If you use current location, coordinates are sent to Open-Meteo for that one-time data check and are not saved to your profile. Do not enter medical record numbers or other highly sensitive details.</span></div><div class="chat-layout"><aside class="chat-sidebar"><button id="new-chat" class="button button-primary">${icon('add')} New question</button><div class="chat-sidebar-title">SUGGESTED QUESTIONS</div><button class="chat-shortcut" data-prompt="I'm planning to travel to Gurugram tomorrow morning. What air-quality information should I check?">I'm travelling tomorrow. What should I check?</button><button class="chat-shortcut" data-prompt="Should I consider indoor activities for my child today? What information should I review first?">Should my child play outdoors?</button><button class="chat-shortcut" data-prompt="How can I reduce common indoor sources of air pollution at home?">How can I improve indoor air?</button><button class="chat-shortcut" data-prompt="Explain what the modelled US AQI value means and what precautions are reasonable today.">Explain today's AQI estimate.</button></aside><section class="chat-main"><div class="chat-heading"><div><strong>UtilityForge Assistant</strong><small>General air-quality information, not medical diagnosis or treatment</small></div><span class="pill teal">Gemini-powered</span></div><div id="chat-messages" class="chat-messages">${state.chat.length ? state.chat.map(renderChatBubble).join('') : `<div class="empty-state"><div>${icon('chat_spark')}</div><strong>What would you like to understand?</strong><p>Choose a suggested question or type your own. Select the family member whose circumstances should guide the answer.</p></div>`}</div><form id="chat-form" class="chat-composer"><div class="chat-context"><div class="form-field"><label for="chat-profile">Family member</label><select id="chat-profile">${state.profiles.map(item => `<option value="${item.id}" ${item.id === profile.id ? 'selected' : ''}>${escapeHtml(item.member_name)}</option>`).join('')}</select></div><div class="form-field"><label for="chat-city">City being checked</label><input id="chat-city" value="${escapeHtml(profile.city)}" required></div><div class="form-field"><label for="chat-state">State / region / country</label><input id="chat-state" value="${escapeHtml(profile.state)}" placeholder="e.g. California, USA or France" required></div></div><div class="chat-input-row"><textarea id="chat-question" placeholder="Ask about family exposure, safe commute times, outdoor activities or indoor air…" rows="2" required></textarea><button class="button button-primary" type="submit" aria-label="Send question">${icon('send')}</button></div><label class="chat-consent"><input id="share-health" type="checkbox"><span>For this answer only, share the selected family member's age and optional health notes with Gemini to tailor the general information. This does not provide a diagnosis.</span></label></form></section></div>`;
+  const locationLabel = state.currentCoordinates
+    ? (state.snapshotLocationLabel || 'your current location')
+    : (state.snapshotLocationLabel || [profile?.city, profile?.state].filter(Boolean).join(', ') || 'your household city');
+  const locationSummary = state.currentCoordinates
+    ? 'Using your current location by default. Mention a city in your question to check that city instead.'
+    : `Using ${locationLabel} by default. Mention a city in your question to check that city instead.`;
+  return `${pageHeader('UTILITYFORGE AI', 'Ask about the air around you', 'Ask about a place, an outdoor activity, commuting or practical home precautions. The assistant uses the available global model estimate and explains its limits.', chatLocationAction)}<div class="chat-location-summary">${icon('location_on')}<span>${escapeHtml(locationSummary)}</span></div><div class="notice warning" style="margin-bottom:15px">${icon('privacy_tip')}<span>Your question and public air-quality context are sent to an AI model for monitoring and analysis. <span id="chat-privacy-owner">${escapeHtml(chatPrivacyOwner(profile))} age and health notes are included only when you explicitly select the sharing option for this question.</span> If you use current location, coordinates are sent to Open-Meteo for that one-time data check and are not saved to your profile. Do not enter medical record numbers or other highly sensitive details.</span></div><div class="chat-layout"><aside class="chat-sidebar"><button id="new-chat" class="button button-primary">${icon('add')} New question</button><div class="chat-sidebar-title">SUGGESTED QUESTIONS</div><button class="chat-shortcut" data-prompt="What air-quality information should I check before travelling tomorrow morning?">I'm travelling tomorrow. What should I check?</button><button id="chat-outdoor-shortcut" class="chat-shortcut" data-prompt="${escapeHtml(outdoorPrompt)}">${chatOutdoorLabel(profile)}</button><button class="chat-shortcut" data-prompt="How can I reduce common indoor sources of air pollution at home?">How can I improve indoor air?</button><button class="chat-shortcut" data-prompt="Explain today's AQI estimate and what precautions are reasonable today.">Explain today's AQI estimate.</button></aside><section class="chat-main"><div class="chat-heading"><div><strong>UtilityForge Assistant</strong><small>General air-quality information, not medical diagnosis or treatment</small></div><span class="pill teal">AI-powered</span></div><div id="chat-messages" class="chat-messages">${state.chat.length ? state.chat.map(renderChatBubble).join('') : `<div class="empty-state"><div>${icon('chat_spark')}</div><strong>What would you like to understand?</strong><p>Choose a suggested question or type your own. Select the person whose circumstances should guide the answer.</p></div>`}</div><form id="chat-form" class="chat-composer"><div class="chat-context"><div class="form-field"><label id="chat-profile-label" for="chat-profile">${selfSelected ? 'You' : 'Family member'}</label><select id="chat-profile">${state.profiles.map(item => `<option value="${item.id}" ${item.id === profile.id ? 'selected' : ''}>${escapeHtml(item.member_name)}${isSelfProfile(item) ? ' (you)' : ''}</option>`).join('')}</select></div></div><div class="chat-input-row"><textarea id="chat-question" placeholder="Ask about the air around you, or mention a city in your question…" rows="2" required></textarea><button class="button button-primary" type="submit" aria-label="Send question">${icon('send')}</button></div><label class="chat-consent"><input id="share-health" type="checkbox"><span id="chat-consent-text">${escapeHtml(chatConsentText(profile))}</span></label></form></section></div>`;
+}
+
+const ASSISTANT_SECTION_LABELS = new Set([
+  'summary', 'assessment', 'current situation', 'air quality', 'air quality context',
+  'how to check', 'what to check', 'where to check', 'when to check',
+  'practical next steps', 'recommendations', 'precautions', 'why this matters',
+  'suggested alternatives', 'important limitations', 'conclusion', 'explanation',
+  'source information', 'data source', 'health guidance', 'additional information',
+  'short assessment', 'remember', 'key takeaways',
+]);
+
+function isAssistantTableSeparator(line) {
+  const cells = String(line).trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(cell => cell.trim());
+  return cells.length > 0 && cells.every(cell => /^:?-{3,}:?$/.test(cell));
+}
+
+function normalizeAssistantLines(lines) {
+  const normalized = [];
+  let index = 0;
+  while (index < lines.length) {
+    const line = lines[index];
+    if (line.startsWith('|') && index + 1 < lines.length && isAssistantTableSeparator(lines[index + 1])) {
+      const cells = row => row.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(cell => cell.trim());
+      const headers = cells(line);
+      index += 2;
+      while (index < lines.length && lines[index].startsWith('|')) {
+        const values = cells(lines[index]);
+        const pieces = values
+          .map((value, position) => {
+            if (!value) return '';
+            return headers[position] ? `${headers[position]}: ${value}` : value;
+          })
+          .filter(Boolean);
+        if (pieces.length) normalized.push(`• ${pieces.join(' ')}`);
+        index += 1;
+      }
+      continue;
+    }
+    if (!/^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line)) normalized.push(line);
+    index += 1;
+  }
+  return normalized;
+}
+
+function formatAssistantText(text) {
+  const rawLines = String(text ?? '').replace(/\r\n?/g, '\n').split('\n').map(line => line.trim());
+  const lines = normalizeAssistantLines(rawLines);
+  const blocks = [];
+  let paragraph = [];
+  let bullets = [];
+  let steps = [];
+
+  const flushParagraph = () => {
+    if (paragraph.length) {
+      blocks.push(`<p>${escapeHtml(paragraph.join(' '))}</p>`);
+      paragraph = [];
+    }
+  };
+  const flushBullets = () => {
+    if (bullets.length) {
+      blocks.push(`<ul>${bullets.map(item => `<li>${escapeHtml(item)}</li>`).join('')}</ul>`);
+      bullets = [];
+    }
+  };
+  const flushSteps = () => {
+    if (!steps.length) return;
+    blocks.push(`<ol class="assistant-steps">${steps.map(step => {
+      const nested = step.items.length
+        ? `<ul>${step.items.map(item => `<li>${escapeHtml(item)}</li>`).join('')}</ul>`
+        : '';
+      return `<li><strong>${escapeHtml(step.text)}</strong>${nested}</li>`;
+    }).join('')}</ol>`);
+    steps = [];
+  };
+
+  for (const line of lines) {
+    if (!line) {
+      flushParagraph();
+      flushBullets();
+      continue;
+    }
+    const numbered = line.match(/^\d{1,2}[.)]\s+(.+)$/);
+    if (numbered) {
+      flushParagraph();
+      flushBullets();
+      steps.push({ text: numbered[1], items: [] });
+      continue;
+    }
+    const bullet = line.match(/^[•\-*]\s+(.*)$/);
+    if (bullet) {
+      flushParagraph();
+      if (steps.length) steps[steps.length - 1].items.push(bullet[1]);
+      else bullets.push(bullet[1]);
+      continue;
+    }
+    flushBullets();
+    flushSteps();
+    const labelledText = line.match(/^([^.!?]{2,60}:)\s+(.+)$/);
+    if (labelledText) {
+      flushParagraph();
+      const label = labelledText[1].replace(/:$/, '').trim();
+      if (ASSISTANT_SECTION_LABELS.has(label.toLowerCase())) {
+        blocks.push(`<h4>${escapeHtml(label)}</h4><p>${escapeHtml(labelledText[2])}</p>`);
+      } else {
+        blocks.push(`<p><strong>${escapeHtml(labelledText[1])}</strong> ${escapeHtml(labelledText[2])}</p>`);
+      }
+      continue;
+    }
+    const sectionHeading = /^[^.!?]{2,80}:$/.test(line)
+      || (line.length <= 60 && !/[.!?:]$/.test(line) && /^[A-Z]/.test(line) && !/^(No|This|Use|For|The|If|Check|Ask|Review|Based|Always|Never|When|Keep|Do|Your|Our)\b/.test(line));
+    if (sectionHeading) {
+      flushParagraph();
+      blocks.push(`<h4>${escapeHtml(line.replace(/:$/, ''))}</h4>`);
+    } else {
+      paragraph.push(line);
+    }
+  }
+  flushParagraph();
+  flushBullets();
+  flushSteps();
+  return blocks.join('') || `<p>${escapeHtml(String(text ?? '').trim())}</p>`;
 }
 
 function renderChatBubble(message) {
-  return `<div class="chat-bubble ${message.role === 'user' ? 'user' : 'assistant'}"><span class="bubble-label">${message.role === 'user' ? 'YOU' : 'UTILITYFORGE AI'}</span>${escapeHtml(message.text)}</div>`;
+  return `<div class="chat-bubble ${message.role === 'user' ? 'user' : 'assistant'}"><span class="bubble-label">${message.role === 'user' ? 'YOU' : 'UTILITYFORGE AI'}</span>${formatAssistantText(message.text)}</div>`;
 }
 
 function familyPage() {
-  const cards = state.profiles.map(profile => `<article class="profile-card"><div class="profile-card-top"><div class="avatar">${escapeHtml(profile.member_name.slice(0,1).toUpperCase())}</div><div style="flex:1;min-width:0"><strong>${escapeHtml(profile.member_name)}</strong><small>${escapeHtml(profile.relationship || 'Family member')} · ${escapeHtml(profile.age)} years old · ${escapeHtml(profile.gender || 'Gender not specified')} ${profile.is_primary ? '· Primary profile' : ''}</small></div>${profile.is_primary ? '<span class="pill good">Primary</span>' : ''}</div><div class="profile-card-content"><div class="profile-location">${icon('location_on')} ${escapeHtml(profile.city)}, ${escapeHtml(profile.state)}</div><div class="profile-health"><strong>Optional health notes</strong>${profile.medical_notes ? escapeHtml(profile.medical_notes) : 'No health notes provided.'}</div></div><div class="profile-card-footer"><button data-edit-profile="${profile.id}">${icon('edit')} Edit details</button>${profile.is_primary ? '<span class="small muted">Account owner</span>' : `<button data-remove-profile="${profile.id}" class="danger-link">Remove member</button>`}</div></article>`).join('');
-  return `${pageHeader('FAMILY HEALTH PROFILES', 'Your household, one place', 'Create a separate age, location and optional health-notes profile for each family member.', `<button class="button button-primary" id="add-family">${icon('person_add')} Add family member</button>`)}<div class="notice">${icon('lock')}<span>Family profile details are encrypted in the local SQLite database. Health notes are not sent to the AI unless you enable the separate sharing option in the chat.</span></div><div class="section-row"><div><h2>Family members</h2><p>${state.profiles.length} profile${state.profiles.length === 1 ? '' : 's'} in this household</p></div></div><div class="grid grid-3">${cards}</div>`;
+  const cards = state.profiles.map(profile => `<article class="profile-card"><div class="profile-card-top"><div class="avatar">${escapeHtml(profile.member_name.slice(0,1).toUpperCase())}</div><div style="flex:1;min-width:0"><strong>${escapeHtml(profile.member_name)}</strong><small>${escapeHtml(profileRelationship(profile))} · ${escapeHtml(profile.age)} years old · ${escapeHtml(profile.gender || 'Gender not specified')} ${profile.is_primary ? '· Primary profile' : ''}</small></div>${profile.is_primary ? '<span class="pill good">Primary</span>' : ''}</div><div class="profile-card-content"><div class="profile-location">${icon('location_on')} ${escapeHtml(profile.city)}, ${escapeHtml(profile.state)}</div><div class="profile-health"><strong>Optional health notes</strong>${profile.medical_notes ? escapeHtml(profile.medical_notes) : 'No health notes provided.'}</div></div><div class="profile-card-footer"><button data-edit-profile="${profile.id}">${icon('edit')} Edit details</button>${profile.is_primary ? '<span class="small muted">Account owner</span>' : `<button data-remove-profile="${profile.id}" class="danger-link">Remove member</button>`}</div></article>`).join('');
+  return `${pageHeader('FAMILY MEMBERS', 'Your household, one place', 'Create a separate age, location and optional health-notes profile for each family member.', `<button class="button button-primary" id="add-family">${icon('person_add')} Add family member</button>`)}<div class="notice">${icon('lock')}<span>Family profile details are encrypted in the local SQLite database. Health notes are not sent to the AI unless you enable the separate sharing option in the chat.</span></div><div class="section-row"><div><h2>Family members</h2><p>${state.profiles.length} profile${state.profiles.length === 1 ? '' : 's'} in this household</p></div></div><div class="grid grid-3">${cards}</div>`;
 }
 
-function notificationsPage() {
-  return `${pageHeader('PREFERENCES', 'Notifications', 'Manage how you would like the application to communicate with you.')}<div class="card"><div class="empty-state"><div>${icon('notifications_paused')}</div><strong>Notifications are not enabled in this local version</strong><p>This build checks air-quality information when you open a page or ask the assistant. It does not run background monitoring or send push alerts.</p></div></div>`;
+function notificationPermission() {
+  if (!('Notification' in window)) return 'unsupported';
+  return Notification.permission;
+}
+
+function restoreNotificationPreference() {
+  let saved = false;
+  try { saved = localStorage.getItem(notificationStorageKey()) === 'enabled'; } catch (_error) {}
+  state.notificationsEnabled = saved && notificationPermission() === 'granted';
+}
+
+async function registerNotificationWorker() {
+  if (!('serviceWorker' in navigator)) return null;
+  try {
+    return await navigator.serviceWorker.register('/sw.js', { scope: '/' });
+  } catch (_error) {
+    return null;
+  }
+}
+
+function startHourlyNotifications() {
+  if (!state.notificationsEnabled || state.notificationTimer) return;
+  state.notificationTimer = window.setInterval(() => generateHourlyNotification(), NOTIFICATION_INTERVAL_MS);
+}
+
+function stopHourlyNotifications() {
+  if (state.notificationTimer) window.clearInterval(state.notificationTimer);
+  state.notificationTimer = null;
+}
+
+async function showBrowserNotification(notification) {
+  const raw = String(notification?.body || '');
+  const body = raw.length > 190 ? `${raw.slice(0, 187).trimEnd()}…` : raw;
+  const title = String(notification?.title || 'UtilityForge air-quality update');
+  const options = {
+    body,
+    icon: '/static/favicon.svg',
+    badge: '/static/favicon.svg',
+    tag: 'utilityforge-aqi',
+    renotify: true,
+    data: { url: '/?page=notifications' },
+  };
+  try {
+    const registration = navigator.serviceWorker ? await navigator.serviceWorker.getRegistration('/') : null;
+    if (registration?.showNotification) {
+      await registration.showNotification(title, options);
+      return;
+    }
+    new Notification(title, options);
+  } catch (_error) {
+    try { new Notification(title, options); } catch (_ignored) {}
+  }
+}
+
+async function generateHourlyNotification(options = {}) {
+  if (!state.notificationsEnabled || notificationPermission() !== 'granted') return null;
+  if (state.notificationBusy) return null;
+  state.notificationBusy = true;
+  try {
+    const coordinates = state.currentCoordinates;
+    const selection = state.locationSelection?.mode === 'city' ? state.locationSelection : null;
+    const result = await api('/api/notifications/check', {
+      method: 'POST',
+      body: JSON.stringify({
+        profile_id: activeProfile()?.id ?? null,
+        city: selection?.city || '',
+        state: selection?.region || '',
+        latitude: coordinates?.latitude ?? null,
+        longitude: coordinates?.longitude ?? null,
+        accuracy: coordinates?.accuracy ?? null,
+      }),
+    });
+    await showBrowserNotification(result);
+    if (state.activePage === 'notifications') renderCurrentPage();
+    else toast('New hourly air-quality update received.', 'success');
+    return result;
+  } catch (error) {
+    if (!options.quiet) toast(`Hourly update failed: ${error.message}`, 'error');
+    return null;
+  } finally {
+    state.notificationBusy = false;
+  }
+}
+
+async function enableBrowserNotifications(button) {
+  if (notificationPermission() === 'unsupported') {
+    toast('This browser does not support notifications.', 'error');
+    return;
+  }
+  setBusy(button, true, 'Enabling');
+  try {
+    const permission = await Notification.requestPermission();
+    if (permission !== 'granted') {
+      toast('Notification permission was not granted. Allow notifications in your browser settings to use hourly updates.', 'warning');
+      return;
+    }
+    await registerNotificationWorker();
+    state.notificationsEnabled = true;
+    try { localStorage.setItem(notificationStorageKey(), 'enabled'); } catch (_error) {}
+    startHourlyNotifications();
+    toast('Hourly notifications are on. Your first AI-generated update is on its way.', 'success');
+    await generateHourlyNotification();
+    renderCurrentPage();
+  } finally {
+    setBusy(button?.isConnected ? button : null, false);
+  }
+}
+
+function disableBrowserNotifications() {
+  stopHourlyNotifications();
+  state.notificationsEnabled = false;
+  try { localStorage.removeItem(notificationStorageKey()); } catch (_error) {}
+  toast('Hourly notifications turned off.', 'success');
+  renderCurrentPage();
+}
+
+async function notificationsPage() {
+  let items = [];
+  try { items = (await api('/api/notifications')).notifications || []; } catch (_error) {}
+  const permission = notificationPermission();
+  let control;
+  if (permission === 'unsupported') {
+    control = `<div class="notice danger">${icon('error')}<span>This browser does not support notifications. Use a current version of Chrome, Edge, Firefox or Safari on localhost or HTTPS.</span></div>`;
+  } else if (permission === 'denied') {
+    control = `<div class="notice warning">${icon('notifications_paused')}<span>Notifications are blocked for this site. Allow them in your browser's site settings, then reload this page.</span></div>`;
+  } else if (state.notificationsEnabled) {
+    control = `<div class="notice success">${icon('notifications_active')}<span>Browser notifications are enabled. UtilityForge prepares an AI-generated AQI update every hour while this tab is open, using the air-quality data already being refreshed for your selected location.</span><div class="inline-actions" style="margin-top:10px"><button id="send-test-notification" class="button button-primary" type="button">${icon('auto_awesome')} Send a test update</button><button id="disable-notifications" class="button button-secondary" type="button">Turn off</button></div></div>`;
+  } else {
+    control = `<div class="notice">${icon('notifications')}<span>Allow browser notifications to receive hourly air-quality guidance: whether it is reasonable to go outside, when a mask is advisable, and precautions to reduce exposure at home.</span><div class="inline-actions" style="margin-top:10px"><button id="enable-notifications" class="button button-primary" type="button">${icon('notifications_active')} Enable browser notifications</button></div></div>`;
+  }
+  const history = items.length
+    ? `<div class="notification-list">${items.map(item => `<article class="notification-item ${item.is_read ? '' : 'unread'}"><div class="notification-item-top"><strong>${escapeHtml(item.title)}</strong><span class="pill ${item.is_read ? 'neutral' : 'teal'}">${item.is_read ? 'Read' : 'New'}</span></div><p>${escapeHtml(item.body)}</p><div class="notification-item-meta">${icon('location_on')} ${escapeHtml(item.location_label || 'Selected location')} · ${escapeHtml(item.category || 'Category unavailable')} · ${escapeHtml(String(item.provider || 'AI').replace(/_/g, ' '))} · ${escapeHtml(item.created_at || '')}</div></article>`).join('')}</div>`
+    : `<div class="empty-state"><div>${icon('notifications_none')}</div><strong>No updates yet</strong><p>Enable notifications to receive your first AI-generated air-quality update.</p></div>`;
+  return `${pageHeader('NOTIFICATIONS', 'Hourly air-quality guidance', 'AI-generated updates from the AQI UtilityForge is already fetching for your selected location.')}<section class="card">${control}</section><section class="card" style="margin-top:17px"><div class="card-title-row"><h2 class="card-title">${icon('history')} Update history</h2>${items.some(item => !item.is_read) ? '<button id="notifications-read-all" class="button button-secondary" type="button">Mark all read</button>' : ''}</div>${history}</section><div class="notice warning" style="margin-top:17px">${icon('info')}<span>Hourly updates are delivered while this app tab is open. Closing the tab stops them; this local prototype does not use a background push service. Health notes are never included in notifications.</span></div>`;
 }
 
 async function settingsPage() {
@@ -655,13 +1370,17 @@ async function settingsPage() {
     ['database', 'Stored on this computer', settings?.storage || 'Account and family profile data are kept locally.'],
     ['password', 'Password protection', settings?.passwords || 'Passwords are stored as salted password hashes.'],
     ['devices', 'Sign-in session', settings?.sessions || 'The browser uses a persistent session cookie.'],
-    ['neurology', 'Gemini data sharing', settings?.ai || 'Questions and public air-quality context are sent to Gemini. Health details are optional for each question.'],
+    ['help', 'Password recovery', settings?.recovery_question ? 'A recovery question is set for password resets.' : 'No recovery question is set. Add one in the card below.'],
+    ['neurology', 'AI data sharing', settings?.ai || 'Questions and public air-quality context are sent to an AI model for monitoring and analysis. Health details are optional for each question.'],
     ['info', 'Prototype limitations', settings?.prototype || 'This application is not a medical device or a production enterprise identity service.'],
   ];
-  const geminiConfigured = integrations?.assistant?.gemini_configured;
+  const aiConfigured = Boolean(integrations?.assistant?.configured);
+  const aiProvider = String(integrations?.assistant?.provider || 'AI').replace(/[_-]/g, ' ').replace(/\b\w/g, char => char.toUpperCase());
   const indoorConfigured = integrations?.indoor_monitoring?.home_assistant_configured;
-  const integrationsCard = `<section class="card" style="margin-top:17px"><div class="card-title-row"><h2 class="card-title">${icon('hub')} Data and AI connections</h2></div><div class="setting-row">${icon('air')}<div><strong>Open-Meteo / CAMS global air-quality model</strong><p>Worldwide city and current-location checks without a personal API key. Values are model estimates using the US AQI scale.</p><span class="pill good">Enabled</span></div></div><div class="setting-row">${icon('sensors')}<div><strong>Indoor / vehicle sensors</strong><p>${indoorConfigured ? 'Home Assistant sensor mapping is configured. UtilityForge can read the configured PM2.5, PM10 and device-AQI entities.' : 'No smart-device bridge is configured. You can record readings manually; automatic readings need a compatible sensor integration.'}</p><span class="pill ${indoorConfigured ? 'good' : 'neutral'}">${indoorConfigured ? 'Home Assistant configured' : 'Manual readings available'}</span></div></div><div class="setting-row">${icon('my_location')}<div><strong>Saved device location</strong><p>When you grant browser permission, the last selected coordinates are saved locally in this browser so refreshing the page can request fresh model data for the same place.</p><button id="clear-saved-location" class="button button-secondary" type="button" style="margin-top:9px">Clear saved location</button></div></div><div class="setting-row">${icon('auto_awesome')}<div><strong>Gemini assistant</strong><p>${geminiConfigured ? `Configured model: ${escapeHtml(integrations.assistant.model || 'configured model')}. If Gemini is temporarily unavailable, the app can prepare a clearly labelled local fallback answer.` : 'No Gemini key is configured. The assistant will provide a clearly labelled local fallback from available data.'}</p><span class="pill ${geminiConfigured ? 'good' : 'warn'}">${geminiConfigured ? 'API key detected' : 'Local fallback available'}</span></div></div></section>`;
-  return `${pageHeader('PREFERENCES', 'Settings & privacy', 'Understand where information is stored and what leaves this computer.')}<div class="grid grid-2"><section class="card"><div class="card-title-row"><h2 class="card-title">${icon('security')} Account and data</h2></div>${entries.slice(0,3).map(([symbol,title,body]) => `<div class="setting-row">${icon(symbol)}<div><strong>${escapeHtml(title)}</strong><p>${escapeHtml(body)}</p></div></div>`).join('')}</section><section class="card"><div class="card-title-row"><h2 class="card-title">${icon('privacy_tip')} Privacy and AI</h2></div>${entries.slice(3).map(([symbol,title,body]) => `<div class="setting-row">${icon(symbol)}<div><strong>${escapeHtml(title)}</strong><p>${escapeHtml(body)}</p></div></div>`).join('')}<div class="setting-row">${icon('logout')}<div><strong>Sign out</strong><p>End the current browser session on this device.</p><button class="button button-secondary" id="settings-signout" style="margin-top:9px">Sign out</button></div></div></section></div>${integrationsCard}<div class="notice warning" style="margin-top:17px">${icon('warning')}<span>Do not expose this local prototype directly to the public internet or use it for emergency decisions. Keep a secure backup of your original .env file, especially APP_ENCRYPTION_KEY.</span></div>`;
+  const integrationsCard = `<section class="card" style="margin-top:17px"><div class="card-title-row"><h2 class="card-title">${icon('hub')} Data and AI connections</h2></div><div class="setting-row">${icon('air')}<div><strong>Open-Meteo / CAMS global air-quality model</strong><p>Worldwide city and current-location checks without a personal API key. Values are model estimates using the US AQI scale.</p><span class="pill good">Enabled</span></div></div><div class="setting-row">${icon('sensors')}<div><strong>Indoor / vehicle sensors</strong><p>${indoorConfigured ? 'Home Assistant sensor mapping is configured. UtilityForge can read the configured PM2.5, PM10 and device-AQI entities.' : 'No smart-device bridge is configured. You can record readings manually; automatic readings need a compatible sensor integration.'}</p><span class="pill ${indoorConfigured ? 'good' : 'neutral'}">${indoorConfigured ? 'Home Assistant configured' : 'Manual readings available'}</span></div></div><div class="setting-row">${icon('my_location')}<div><strong>Saved device location</strong><p>When you grant browser permission, the last selected coordinates are saved locally in this browser so refreshing the page can request fresh model data for the same place.</p><button id="clear-saved-location" class="button button-secondary" type="button" style="margin-top:9px">Clear saved location</button></div></div><div class="setting-row">${icon('auto_awesome')}<div><strong>AI assistant</strong><p>${aiConfigured ? `Configured provider: ${escapeHtml(aiProvider)} · model: ${escapeHtml(integrations?.assistant?.model || 'configured model')}. If the AI model is temporarily unavailable, the app can prepare a clearly labelled local fallback answer.` : 'No cloud AI provider key is configured. The assistant will provide a clearly labelled local fallback from available data.'}</p><span class="pill ${aiConfigured ? 'good' : 'warn'}">${aiConfigured ? 'AI provider configured' : 'Local fallback available'}</span></div></div></section>`;
+  const recoveryQuestion = String(settings?.recovery_question || '');
+  const recoveryQuestionCard = `<section class="card" style="margin-top:17px"><div class="card-title-row"><h2 class="card-title">${icon('help')} Recovery question</h2></div><div class="setting-row">${icon('question_answer')}<div><strong>${recoveryQuestion ? escapeHtml(recoveryQuestion) : 'Set a recovery question'}</strong><p>Used only when you forget your password. Choose an answer you will remember; it is stored as a salted hash, not plain text.</p><form id="recovery-question-form" class="inline-form"><input id="recovery-question" name="question" type="text" value="${escapeHtml(recoveryQuestion)}" placeholder="e.g. What was your first pet's name?" required minlength="5" maxlength="200"><input id="recovery-answer" name="answer" type="text" placeholder="New answer" autocomplete="off" required minlength="2" maxlength="200"><button class="button button-primary" type="submit">Save question</button></form><small id="recovery-question-status" class="small muted">${recoveryQuestion ? 'Saving again replaces both the question and the answer.' : 'Add one before using “Forgot your password?”.'}</small></div></div></section>`;
+  return `${pageHeader('PREFERENCES', 'Settings & privacy', 'Understand where information is stored and what leaves this computer.')}<div class="grid grid-2"><section class="card"><div class="card-title-row"><h2 class="card-title">${icon('security')} Account and data</h2></div>${entries.slice(0,4).map(([symbol,title,body]) => `<div class="setting-row">${icon(symbol)}<div><strong>${escapeHtml(title)}</strong><p>${escapeHtml(body)}</p></div></div>`).join('')}</section><section class="card"><div class="card-title-row"><h2 class="card-title">${icon('privacy_tip')} Privacy and AI</h2></div>${entries.slice(4).map(([symbol,title,body]) => `<div class="setting-row">${icon(symbol)}<div><strong>${escapeHtml(title)}</strong><p>${escapeHtml(body)}</p></div></div>`).join('')}<div class="setting-row">${icon('logout')}<div><strong>Sign out</strong><p>End the current browser session on this device.</p><button class="button button-secondary" id="settings-signout" style="margin-top:9px">Sign out</button></div></div></section></div>${recoveryQuestionCard}${integrationsCard}<div class="notice warning" style="margin-top:17px">${icon('warning')}<span>Do not expose this local prototype directly to the public internet or use it for emergency decisions. Keep a secure backup of your original .env file, especially APP_ENCRYPTION_KEY.</span></div>`;
 }
 
 async function renderCurrentPage() {
@@ -677,7 +1396,7 @@ async function renderCurrentPage() {
     else if (page === 'indoor') view.innerHTML = indoorPage();
     else if (page === 'chat') view.innerHTML = chatPage();
     else if (page === 'family') view.innerHTML = familyPage();
-    else if (page === 'notifications') view.innerHTML = notificationsPage();
+    else if (page === 'notifications') view.innerHTML = await notificationsPage();
     else if (page === 'settings') view.innerHTML = await settingsPage();
     bindPageEvents();
     if (page === 'indoor') { loadIndoorGuidance(); loadIndoorReadings(); loadHomeAssistantReadings(); }
@@ -721,7 +1440,6 @@ async function checkBrowserLocation(button) {
     const coordinates = { latitude: position.coords.latitude, longitude: position.coords.longitude, accuracy: position.coords.accuracy };
     saveLocationSelection({ mode: 'coordinates', ...coordinates, label: 'Your saved device location' }, null);
     await loadSnapshotForCoordinates(coordinates, { label: 'Your saved device location', persist: true, quiet: false });
-    $('#topbar-location-label').textContent = 'Your saved device location';
   } catch (error) {
     toast(error.message, 'error');
     const results = $('#aqi-results');
@@ -751,6 +1469,46 @@ function bindPageEvents() {
   $('#use-location-air-quality')?.addEventListener('click', event => checkBrowserLocation(event.currentTarget));
   $('#use-location-chat')?.addEventListener('click', event => checkBrowserLocation(event.currentTarget));
   $('#manage-family')?.addEventListener('click', () => navigate('family'));
+  $('#enable-notifications')?.addEventListener('click', event => enableBrowserNotifications(event.currentTarget));
+  $('#disable-notifications')?.addEventListener('click', disableBrowserNotifications);
+  $('#send-test-notification')?.addEventListener('click', async event => {
+    const button = event.currentTarget;
+    setBusy(button, true, 'Preparing');
+    try { await generateHourlyNotification(); }
+    finally { setBusy(button.isConnected ? button : null, false); }
+  });
+  $('#notifications-read-all')?.addEventListener('click', async () => {
+    try {
+      await api('/api/notifications/read-all', { method: 'POST', body: '{}' });
+      renderCurrentPage();
+    } catch (error) { toast(error.message, 'error'); }
+  });
+  $('#recovery-question-form')?.addEventListener('submit', async event => {
+    event.preventDefault();
+    const formElement = event.currentTarget;
+    const button = $('button[type="submit"]', formElement);
+    const form = new FormData(formElement);
+    const questionInput = $('#recovery-question');
+    const answerInput = $('#recovery-answer');
+    const status = $('#recovery-question-status');
+    setBusy(button, true, 'Saving');
+    try {
+      const result = await api('/api/account/recovery-question', {
+        method: 'POST',
+        body: JSON.stringify({ question: form.get('question'), answer: form.get('answer') }),
+      });
+      if (questionInput) questionInput.value = result.question;
+      if (answerInput) answerInput.value = '';
+      if (status) status.textContent = result.message;
+      toast(result.message, 'success');
+      renderCurrentPage();
+    } catch (error) {
+      if (status) status.textContent = error.message;
+      toast(error.message, 'error');
+    } finally {
+      setBusy(button?.isConnected ? button : null, false);
+    }
+  });
   $$('[data-go]').forEach(button => button.addEventListener('click', () => navigate(button.dataset.go)));
 
   $('#air-form')?.addEventListener('submit', async event => {
@@ -761,7 +1519,6 @@ function bindPageEvents() {
     try {
       const snapshot = await loadSnapshot(city, region, { force: true });
       const target = $('#aqi-results'); if (target) target.innerHTML = sourceSnapshot(snapshot);
-      $('#topbar-location-label').textContent = `${city}, ${region}`;
     } catch (error) {
       const target = $('#aqi-results'); if (target) target.innerHTML = `<div class="notice danger">${icon('error')}<span>${escapeHtml(error.message)}</span></div>`;
     } finally { setBusy(button, false); }
@@ -811,7 +1568,8 @@ function bindPageEvents() {
   $('#refresh-indoor-history')?.addEventListener('click', () => { loadIndoorReadings(); loadHomeAssistantReadings(); });
   $('#indoor-reading-form')?.addEventListener('submit', async event => {
     event.preventDefault();
-    const button = $('button[type="submit"]', event.currentTarget);
+    const formElement = event.currentTarget;
+    const button = $('button[type="submit"]', formElement);
     const optionalNumber = selector => $(selector).value.trim() === '' ? null : Number($(selector).value);
     const locationName = $('#indoor-location-name').value;
     const payload = {
@@ -830,7 +1588,7 @@ function bindPageEvents() {
     setBusy(button, true, 'Saving reading');
     try {
       await api('/api/indoor-readings', { method: 'POST', body: JSON.stringify(payload) });
-      event.currentTarget.reset();
+      formElement.reset();
       $('#indoor-location-name').value = locationName;
       toast('Indoor reading saved to your household history.', 'success');
       await loadIndoorReadings();
@@ -840,10 +1598,15 @@ function bindPageEvents() {
 
   $('#new-chat')?.addEventListener('click', () => { state.chat = []; renderCurrentPage(); });
   $$('[data-prompt]').forEach(button => button.addEventListener('click', () => {
-    const input = $('#chat-question'); if (input) { input.value = button.dataset.prompt; input.focus(); }
+    const input = $('#chat-question');
+    if (!input) return;
+    input.value = button.dataset.prompt;
+    input.focus();
   }));
+  $('#chat-profile')?.addEventListener('change', updateChatIdentityCopy);
+  updateChatIdentityCopy();
   $('#chat-form')?.addEventListener('submit', sendChatMessage);
-  ['#chat-city', '#chat-state'].forEach(selector => $(selector)?.addEventListener('input', () => { state.currentCoordinates = null; }));
+  if (state.activePage === 'chat') ensureChatLocation();
 
   $('#add-family')?.addEventListener('click', () => openProfileDialog());
   $$('[data-edit-profile]').forEach(button => button.addEventListener('click', () => {
@@ -873,13 +1636,32 @@ function bindPlannerChecks() {
   }));
 }
 
+async function ensureChatLocation() {
+  if (state.currentCoordinates || state.chatLocationRequested) return;
+  state.chatLocationRequested = true;
+  try {
+    const position = await browserPosition();
+    const coordinates = {
+      latitude: position.coords.latitude,
+      longitude: position.coords.longitude,
+      accuracy: position.coords.accuracy,
+    };
+    state.currentCoordinates = coordinates;
+    saveLocationSelection({ mode: 'coordinates', ...coordinates, label: 'Your saved device location' }, null);
+    renderCurrentPage();
+  } catch (_error) {
+    // Permission denial is handled quietly; the profile city remains available as a fallback.
+  }
+}
+
 async function sendChatMessage(event) {
   event.preventDefault();
   const question = $('#chat-question').value.trim();
   if (!question) return;
   const profileId = Number($('#chat-profile').value);
-  const city = $('#chat-city').value.trim();
-  const region = $('#chat-state').value.trim();
+  const guidanceProfile = state.profiles.find(item => item.id === profileId) || activeProfile();
+  const city = guidanceProfile?.city || '';
+  const region = guidanceProfile?.state || '';
   const shareHealth = $('#share-health').checked;
   state.chat.push({ role: 'user', text: question });
   const messages = $('#chat-messages');
@@ -904,13 +1686,23 @@ async function sendChatMessage(event) {
     const note = document.createElement('div');
     note.className = 'chat-bubble assistant';
     const providerNote = result.provider === 'local_fallback'
-      ? `<p class="small"><strong>Local fallback used:</strong> ${escapeHtml(result.notice || 'Gemini was unavailable.')}</p>`
-      : `<p class="small"><strong>Generated by Gemini.</strong></p>`;
-    note.innerHTML = `<span class="bubble-label">DATA CONTEXT</span>${providerNote}${escapeHtml(sourceNote)}\n${result.health_details_shared ? 'The selected profile’s age and optional health notes were sent to Gemini for this answer because you enabled sharing.' : 'No family health notes were sent to Gemini for this answer.'}`;
+      ? `<p class="small"><strong>Local fallback used:</strong> ${escapeHtml(result.notice || 'The AI model was unavailable.')}</p>`
+      : `<p class="small"><strong>Generated by the AI model.</strong></p>`;
+    const healthOwner = isSelfProfile(guidanceProfile)
+      ? 'Your'
+      : guidanceProfile?.member_name
+        ? `${guidanceProfile.member_name}’s`
+        : 'The selected profile’s';
+    const healthNote = result.health_details_shared
+      ? `${healthOwner} age and optional health notes were sent to the AI model for this answer because you enabled sharing.`
+      : 'No health notes were sent to the AI model for this answer.';
+    note.innerHTML = `<span class="bubble-label">DATA CONTEXT</span>${providerNote}<p class="small">${escapeHtml(sourceNote)}</p><p class="small">${escapeHtml(healthNote)}</p>`;
     messages.appendChild(note);
     scrollChatToBottom();
     state.snapshot = result.snapshot;
-    state.snapshotLocation = `${city.toLowerCase()}|${region.toLowerCase()}`;
+    const snapshotCity = result.snapshot?.location?.name || city;
+    const snapshotRegion = result.snapshot?.location?.state || region;
+    state.snapshotLocation = `${String(snapshotCity).toLowerCase()}|${String(snapshotRegion).toLowerCase()}`;
   } catch (error) {
     const pending = $('#chat-pending'); if (pending) pending.remove();
     state.chat.push({ role: 'assistant', text: `I couldn't complete that request. ${error.message}\n\nYour question is still available in the conversation. Please try again later.` });
@@ -924,7 +1716,7 @@ async function sendChatMessage(event) {
 
 const profileDialog = $('#profile-dialog');
 function openProfileDialog(profile = null) {
-  $('#profile-dialog-title').textContent = profile ? 'Edit family member' : 'Add family member';
+  $('#profile-dialog-title').textContent = isSelfProfile(profile) ? 'Edit your profile' : (profile ? 'Edit family member' : 'Add family member');
   $('#profile-id').value = profile?.id || '';
   $('#profile-name').value = profile?.member_name || '';
   $('#profile-relationship').value = profile?.relationship || 'Family member';
@@ -947,6 +1739,7 @@ profileDialog.addEventListener('click', event => {
 $('#profile-form').addEventListener('submit', async event => {
   event.preventDefault();
   const id = $('#profile-id').value;
+  const editedProfile = id ? state.profiles.find(profile => profile.id === Number(id)) : null;
   const button = $('#save-profile-button');
   const payload = {
     member_name: $('#profile-name').value.trim(), relationship: $('#profile-relationship').value,
@@ -960,7 +1753,7 @@ $('#profile-form').addEventListener('submit', async event => {
     else await api('/api/profiles', { method: 'POST', body: JSON.stringify(payload) });
     await loadProfiles();
     closeProfileDialog();
-    toast(id ? 'Family profile updated.' : 'Family member added.', 'success');
+    toast(id ? (isSelfProfile(editedProfile) ? 'Your profile updated.' : 'Family profile updated.') : 'Family member added.', 'success');
     renderCurrentPage();
   } catch (error) { toast(error.message, 'error'); }
   finally { setBusy(button, false); }
