@@ -115,8 +115,6 @@ def initialize_database() -> None:
         connection.execute("CREATE INDEX IF NOT EXISTS idx_notifications_owner_time ON notifications(owner_user_id, created_at DESC, id DESC)")
         # Older databases predate these account columns; add them without touching existing rows.
         user_columns = {row["name"] for row in connection.execute("PRAGMA table_info(users)").fetchall()}
-        if "email" not in user_columns:
-            connection.execute("ALTER TABLE users ADD COLUMN email TEXT NOT NULL DEFAULT ''")
         if "recovery_question" not in user_columns:
             connection.execute("ALTER TABLE users ADD COLUMN recovery_question TEXT NOT NULL DEFAULT ''")
         if "recovery_answer_salt" not in user_columns:
@@ -136,10 +134,9 @@ def initialize_database() -> None:
         """)
         connection.execute("CREATE INDEX IF NOT EXISTS idx_password_resets_hash ON password_reset_tokens(token_hash)")
         connection.execute("CREATE INDEX IF NOT EXISTS idx_password_resets_expiry ON password_reset_tokens(expires_at)")
-
-
-def _normalise_email(value: Any) -> str:
-    return re.sub(r"\s+", "", str(value or "")).strip().casefold()
+        reset_columns = {row["name"] for row in connection.execute("PRAGMA table_info(password_reset_tokens)").fetchall()}
+        if "attempts" not in reset_columns:
+            connection.execute("ALTER TABLE password_reset_tokens ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
 
 
 def _normalise_answer(value: Any) -> str:
@@ -167,26 +164,20 @@ def create_account(
     medical_notes: str,
     recovery_question: str,
     recovery_answer: str,
-    email: str = "",
 ) -> int:
     username_clean = username.strip().lower()
     name_clean = display_name.strip()
-    email_clean = _normalise_email(email)
-    question_clean, answer_salt, answer_hash = _prepare_recovery(recovery_question, recovery_answer)
     if not username_clean or not name_clean:
         raise ValueError("Enter your name and a username.")
     if len(username_clean) < 3:
         raise ValueError("Your username must contain at least 3 characters.")
-    if email_clean and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email_clean):
-        raise ValueError("Enter a valid email address, or leave it blank.")
     if len(password) < 12:
         raise ValueError("Choose a password with at least 12 characters.")
     if not city.strip() or not state.strip():
         raise ValueError("Enter the city and state for your profile.")
     if not 1 <= int(age) <= 120:
         raise ValueError("Enter an age between 1 and 120.")
-    if email_clean and find_account_by_identifier(email_clean):
-        raise ValueError("That email address is already registered on this computer.")
+    question_clean, answer_salt, answer_hash = _prepare_recovery(recovery_question, recovery_answer)
     salt, saved_hash = hash_password(password)
     details = {
         "member_name": name_clean,
@@ -200,8 +191,8 @@ def create_account(
     try:
         with database_connection() as connection:
             cursor = connection.execute(
-                "INSERT INTO users (username, display_name, email, password_salt, password_hash, recovery_question, recovery_answer_salt, recovery_answer_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (username_clean, name_clean, email_clean, salt, saved_hash, question_clean, answer_salt, answer_hash),
+                "INSERT INTO users (username, display_name, password_salt, password_hash, recovery_question, recovery_answer_salt, recovery_answer_hash) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (username_clean, name_clean, salt, saved_hash, question_clean, answer_salt, answer_hash),
             )
             user_id = int(cursor.lastrowid)
             connection.execute(
@@ -222,44 +213,6 @@ def sign_in(username: str, password: str) -> dict[str, Any] | None:
     if row is None or not password_matches(password, row["password_salt"], row["password_hash"]):
         return None
     return {"id": int(row["id"]), "username": row["username"], "display_name": row["display_name"]}
-
-
-def find_account_by_identifier(identifier: str) -> dict[str, Any] | None:
-    """Look up an account by username or email without exposing password hashes."""
-    value = str(identifier or "").strip().casefold()
-    if not value:
-        return None
-    with database_connection() as connection:
-        row = connection.execute(
-            "SELECT id, username, display_name, email FROM users WHERE username = ? OR email = ?",
-            (value, value),
-        ).fetchone()
-    if row is None:
-        return None
-    return {
-        "id": int(row["id"]),
-        "username": row["username"],
-        "display_name": row["display_name"],
-        "email": row["email"],
-    }
-
-
-def get_user_email(user_id: int) -> str:
-    with database_connection() as connection:
-        row = connection.execute("SELECT email FROM users WHERE id = ?", (user_id,)).fetchone()
-    return str(row["email"] or "") if row else ""
-
-
-def set_user_email(user_id: int, email: str) -> str:
-    email_clean = _normalise_email(email)
-    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email_clean):
-        raise ValueError("Enter a valid email address.")
-    existing = find_account_by_identifier(email_clean)
-    if existing and existing["id"] != user_id:
-        raise ValueError("That email address is already registered on this computer.")
-    with database_connection() as connection:
-        connection.execute("UPDATE users SET email = ? WHERE id = ?", (email_clean, user_id))
-    return email_clean
 
 
 def get_account_recovery_question(username: str) -> dict[str, Any] | None:
@@ -303,20 +256,72 @@ def verify_recovery_answer(user_id: int, answer: str) -> bool:
     return password_matches(_normalise_answer(answer), row["recovery_answer_salt"], row["recovery_answer_hash"])
 
 
+def verify_user_password(user_id: int, password: str) -> bool:
+    with database_connection() as connection:
+        row = connection.execute(
+            "SELECT password_salt, password_hash FROM users WHERE id = ?",
+            (user_id,),
+        ).fetchone()
+    if row is None:
+        return False
+    return password_matches(password, row["password_salt"], row["password_hash"])
+
+
+def invalidate_password_resets(user_id: int) -> None:
+    now = datetime.now(timezone.utc).isoformat()
+    with database_connection() as connection:
+        connection.execute(
+            "UPDATE password_reset_tokens SET used_at = ? WHERE owner_user_id = ? AND used_at IS NULL",
+            (now, user_id),
+        )
+
+
+def record_password_reset_failure(token: str, limit: int = 5) -> int:
+    """Count a wrong recovery answer and invalidate the session at the limit."""
+    now = datetime.now(timezone.utc).isoformat()
+    token_hash = hash_reset_token(token)
+    with database_connection() as connection:
+        row = connection.execute(
+            "SELECT id, attempts FROM password_reset_tokens WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?",
+            (token_hash, now),
+        ).fetchone()
+        if row is None:
+            return 0
+        attempts = int(row["attempts"]) + 1
+        if attempts >= limit:
+            connection.execute(
+                "UPDATE password_reset_tokens SET attempts = ?, used_at = ? WHERE id = ?",
+                (attempts, now, row["id"]),
+            )
+            return 0
+        connection.execute(
+            "UPDATE password_reset_tokens SET attempts = ? WHERE id = ?",
+            (attempts, row["id"]),
+        )
+        return limit - attempts
+
+
 def get_password_reset_owner(token: str) -> int | None:
     """Return the account for a valid reset session without consuming it."""
     now = datetime.now(timezone.utc).isoformat()
     with database_connection() as connection:
         row = connection.execute(
-            "SELECT owner_user_id FROM password_reset_tokens WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?",
+            "SELECT owner_user_id FROM password_reset_tokens WHERE token_hash = ? AND used_at IS NULL AND expires_at > ? AND attempts < 5",
             (hash_reset_token(token), now),
         ).fetchone()
     return int(row["owner_user_id"]) if row else None
 
 
 def create_password_reset(user_id: int, token: str, expires_at: datetime) -> None:
+    now = datetime.now(timezone.utc).isoformat()
     with database_connection() as connection:
-        connection.execute("DELETE FROM password_reset_tokens WHERE expires_at <= ?", (datetime.now(timezone.utc).isoformat(),))
+        connection.execute("DELETE FROM password_reset_tokens WHERE expires_at <= ?", (now,))
+        # Only one active reset session per account; a newly requested question
+        # invalidates any earlier token.
+        connection.execute(
+            "UPDATE password_reset_tokens SET used_at = ? WHERE owner_user_id = ? AND used_at IS NULL",
+            (now, user_id),
+        )
         connection.execute(
             "INSERT INTO password_reset_tokens (owner_user_id, token_hash, expires_at) VALUES (?, ?, ?)",
             (user_id, hash_reset_token(token), expires_at.isoformat()),
@@ -403,7 +408,12 @@ def get_family_profiles(owner_user_id: int) -> list[dict[str, Any]]:
     for row in rows:
         details = decrypt_profile_details(row["encrypted_details"])
         details.setdefault("gender", "Prefer not to say")
-        result.append({"id": int(row["id"]), "is_primary": bool(row["is_primary"]), "relationship": details.get("relationship", "Family member"), **details})
+        # Trusted row metadata must win over any values inside the encrypted payload.
+        is_primary = bool(row["is_primary"])
+        relationship = "You" if is_primary else str(details.get("relationship") or "Family member").strip()
+        if not is_primary and relationship.casefold() == "you":
+            relationship = "Family member"
+        result.append({**details, "id": int(row["id"]), "is_primary": is_primary, "relationship": relationship})
     return result
 
 
@@ -416,8 +426,11 @@ def _validate_profile(member_name: str, age: int, city: str, state: str) -> None
 
 def add_family_profile(owner_user_id: int, member_name: str, age: int, city: str, state: str, medical_notes: str, relationship: str = "Family member", gender: str = "Prefer not to say") -> int:
     _validate_profile(member_name, age, city, state)
+    relationship_clean = relationship.strip() or "Family member"
+    if relationship_clean.casefold() == "you":
+        raise ValueError("Only your primary profile can represent you. Choose a different relationship.")
     details = {
-        "member_name": member_name.strip(), "relationship": relationship.strip() or "Family member",
+        "member_name": member_name.strip(), "relationship": relationship_clean,
         "age": int(age), "city": city.strip(), "state": state.strip(), "medical_notes": medical_notes.strip(),
         "gender": gender.strip() or "Prefer not to say",
     }
@@ -432,13 +445,24 @@ def add_family_profile(owner_user_id: int, member_name: str, age: int, city: str
 
 def update_family_profile(owner_user_id: int, profile_id: int, member_name: str, age: int, city: str, state: str, medical_notes: str, relationship: str = "Family member", gender: str = "Prefer not to say") -> bool:
     _validate_profile(member_name, age, city, state)
-    details = {
-        "member_name": member_name.strip(), "relationship": relationship.strip() or "Family member",
-        "age": int(age), "city": city.strip(), "state": state.strip(), "medical_notes": medical_notes.strip(),
-        "gender": gender.strip() or "Prefer not to say",
-    }
-    encrypted = encrypt_profile_details(details)
+    relationship_clean = relationship.strip() or "Family member"
     with database_connection() as connection:
+        row = connection.execute(
+            "SELECT is_primary FROM family_profiles WHERE id = ? AND owner_user_id = ?",
+            (profile_id, owner_user_id),
+        ).fetchone()
+        if row is None:
+            return False
+        if row["is_primary"]:
+            relationship_clean = "You"
+        elif relationship_clean.casefold() == "you":
+            raise ValueError("Only your primary profile can represent you. Choose a different relationship.")
+        details = {
+            "member_name": member_name.strip(), "relationship": relationship_clean,
+            "age": int(age), "city": city.strip(), "state": state.strip(), "medical_notes": medical_notes.strip(),
+            "gender": gender.strip() or "Prefer not to say",
+        }
+        encrypted = encrypt_profile_details(details)
         cursor = connection.execute(
             "UPDATE family_profiles SET encrypted_details = ? WHERE id = ? AND owner_user_id = ?",
             (encrypted, profile_id, owner_user_id),

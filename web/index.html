@@ -4,13 +4,13 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#faf8ff">
-  <meta name="description" content="UtilityForge helps households understand air quality and make more informed daily decisions.">
-  <title>UtilityForge — Breathe Smarter</title>
+  <meta name="description" content="Urban Air Quality Assistant">
+  <title>UtilityForge | Urban Air Quality Assistant</title>
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@600;700;800&family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@20..48,400,0,0&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/static/styles.css">
+  <link rel="stylesheet" href="/static/styles.css?v=2.2.1">
 </head>
 <body>
   <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="true"></div>
@@ -18,8 +18,8 @@
   <section id="auth-screen" class="auth-screen">
     <div class="auth-hero">
       <a class="brand brand-large" href="#" aria-label="UtilityForge home">
-        <span class="brand-mark"><span class="material-symbols-outlined">air</span></span>
-        <span><strong>UtilityForge</strong><small>Breathe Smarter. Live Healthier.</small></span>
+        <span class="brand-mark"><span class="material-symbols-outlined" aria-hidden="true">air</span></span>
+        <span><strong>UtilityForge</strong><small>Urban Air Quality Assistant</small></span>
       </a>
       <div class="auth-hero-copy">
         <span class="eyebrow"><span class="status-dot"></span> YOUR FAMILY AIR-QUALITY COMPANION</span>
@@ -27,15 +27,15 @@
         <p>Understand local air conditions, plan lower-exposure routines, and get practical guidance for the people in your household.</p>
       </div>
       <div class="auth-feature-grid">
-        <article class="auth-feature"><span class="feature-icon"><span class="material-symbols-outlined">sensors</span></span><h3>Live context</h3><p>Review the global model estimate, pollutant values and update time.</p></article>
-        <article class="auth-feature"><span class="feature-icon green"><span class="material-symbols-outlined">diversity_1</span></span><h3>Family-aware</h3><p>Keep a separate profile for each family member, with optional health notes.</p></article>
-        <article class="auth-feature"><span class="feature-icon amber"><span class="material-symbols-outlined">route</span></span><h3>Everyday choices</h3><p>Plan routines, consider travel alternatives, and understand why they matter.</p></article>
+        <article class="auth-feature"><span class="feature-icon"><span class="material-symbols-outlined" aria-hidden="true">sensors</span></span><h3>Live context</h3><p>Review the global model estimate, pollutant values and update time.</p></article>
+        <article class="auth-feature"><span class="feature-icon green"><span class="material-symbols-outlined" aria-hidden="true">diversity_1</span></span><h3>Family-aware</h3><p>Keep a separate profile for each family member, with optional health notes.</p></article>
+        <article class="auth-feature"><span class="feature-icon amber"><span class="material-symbols-outlined" aria-hidden="true">route</span></span><h3>Everyday choices</h3><p>Plan routines, consider travel alternatives, and understand why they matter.</p></article>
       </div>
       <div class="auth-quote-card">
         <div class="quote-symbol">“</div>
         <div><strong>Clear information. Practical next steps.</strong><p>Air-quality information can vary by location and source. UtilityForge keeps those details visible so your household can make informed choices.</p></div>
       </div>
-      <div class="auth-hero-footer"><span>UTILITYFORGE</span><span>ENVIRONMENTAL WELLNESS ASSISTANT</span></div>
+      <div class="auth-hero-footer"><span>UTILITYFORGE</span><span>URBAN AIR QUALITY ASSISTANT</span></div>
     </div>
 
     <div class="auth-panel-wrap">
@@ -45,9 +45,9 @@
           <h2 id="auth-title">Welcome back</h2>
           <p id="auth-subtitle">Sign in to continue to your household dashboard.</p>
         </div>
-        <div class="auth-tabs" role="tablist" aria-label="Account access">
-          <button class="auth-tab active" id="login-tab" type="button" role="tab" aria-selected="true">Sign in</button>
-          <button class="auth-tab" id="register-tab" type="button" role="tab" aria-selected="false">Create account</button>
+        <div class="auth-tabs" role="group" aria-label="Account access">
+          <button class="auth-tab active" id="login-tab" type="button" aria-pressed="true">Sign in</button>
+          <button class="auth-tab" id="register-tab" type="button" aria-pressed="false">Create account</button>
         </div>
 
         <form id="login-form" class="auth-form" autocomplete="on">
@@ -57,7 +57,7 @@
           <input id="login-password" name="password" type="password" placeholder="Enter your password" autocomplete="current-password" required>
           <div class="auth-forgot-row"><button id="forgot-password-link" class="text-button" type="button">Forgot your password?</button></div>
           <label class="check-row"><input id="remember-me" type="checkbox" checked><span>Remember this device for 30 days</span></label>
-          <button class="button button-primary button-full" type="submit"><span>Sign in to UtilityForge</span><span class="material-symbols-outlined">arrow_forward</span></button>
+          <button class="button button-primary button-full" type="submit"><span>Sign in to UtilityForge</span><span class="material-symbols-outlined" aria-hidden="true">arrow_forward</span></button>
           <p class="form-footnote">Your password is checked against a salted password hash. It is never stored as plain text.</p>
         </form>
 
@@ -73,7 +73,7 @@
           <input id="reset-token" type="hidden">
           <p id="reset-question" class="notice hidden"></p>
           <label class="field-label" for="reset-answer">Your answer</label>
-          <input id="reset-answer" name="answer" type="text" placeholder="Enter your recovery answer" autocomplete="off" required>
+          <input id="reset-answer" name="answer" type="text" placeholder="Enter your recovery answer" autocomplete="off" aria-describedby="reset-question" required>
           <label class="field-label" for="reset-password">New password</label>
           <input id="reset-password" name="password" type="password" placeholder="At least 12 characters" autocomplete="new-password" required minlength="12">
           <div class="field-row-label"><label class="field-label" for="reset-confirm">Confirm new password</label><button class="text-button" type="button" data-toggle-password="reset-confirm">Show password</button></div>
@@ -95,38 +95,39 @@
             <div class="field full-span"><label class="field-label" for="register-state">State / region / country</label><input id="register-state" name="state" placeholder="e.g. Delhi, Ontario, Canada, France" required></div>
             <div class="field full-span"><label class="field-label" for="register-health">Health notes <span class="optional">(optional)</span></label><textarea id="register-health" name="medical_notes" rows="3" placeholder="Only include information you are comfortable storing locally. Do not enter medical record numbers."></textarea><span class="field-hint">Your health notes are encrypted in the local database and are not shared with the AI unless you separately enable sharing for a chat.</span></div>
           </div>
-          <button class="button button-primary button-full" type="submit">Create account <span class="material-symbols-outlined">arrow_forward</span></button>
+          <button class="button button-primary button-full" type="submit">Create account <span class="material-symbols-outlined" aria-hidden="true">arrow_forward</span></button>
           <p class="form-footnote">By creating an account, you understand this is a local prototype and not a medical service.</p>
         </form>
         <div id="auth-message" class="inline-message hidden" role="alert"></div>
-        <div class="auth-security"><span class="material-symbols-outlined">lock</span><span>Family profile details are encrypted before being saved on this computer.</span></div>
+        <div class="auth-security"><span class="material-symbols-outlined" aria-hidden="true">lock</span><span>Family profile details are encrypted before being saved on this computer.</span></div>
       </div>
     </div>
   </section>
 
   <div id="app-shell" class="app-shell hidden">
+    <a class="skip-link" href="#page-view">Skip to main content</a>
     <aside id="sidebar" class="sidebar">
       <div class="sidebar-top">
         <a class="brand" href="#overview" aria-label="UtilityForge overview">
-          <span class="brand-mark"><span class="material-symbols-outlined">air</span></span>
-          <span><strong>UtilityForge</strong><small>Breathe Smarter. Live Healthier.</small></span>
+          <span class="brand-mark"><span class="material-symbols-outlined" aria-hidden="true">air</span></span>
+          <span><strong>UtilityForge</strong><small>Urban Air Quality Assistant</small></span>
         </a>
         <div class="sidebar-divider"></div>
         <nav class="primary-nav" aria-label="Main navigation">
           <div class="nav-group"><span class="nav-group-label">DASHBOARD</span>
-            <button class="nav-link active" data-page="overview"><span class="material-symbols-outlined">grid_view</span>Overview</button>
-            <button class="nav-link" data-page="chat"><span class="material-symbols-outlined">auto_awesome</span>Ask UtilityForge AI</button>
-            <button class="nav-link" data-page="air-quality"><span class="material-symbols-outlined">air</span>Air Quality Monitor</button>
-            <button class="nav-link" data-page="destination"><span class="material-symbols-outlined">near_me</span>Destination Checker</button>
-            <button class="nav-link" data-page="planner"><span class="material-symbols-outlined">calendar_month</span>Daily Planner</button>
-            <button class="nav-link" data-page="indoor"><span class="material-symbols-outlined">home_health</span>Indoor Air Quality</button>
+            <button class="nav-link active" data-page="overview"><span class="material-symbols-outlined" aria-hidden="true">grid_view</span>Overview</button>
+            <button class="nav-link" data-page="chat"><span class="material-symbols-outlined" aria-hidden="true">auto_awesome</span>Ask UtilityForge AI</button>
+            <button class="nav-link" data-page="air-quality"><span class="material-symbols-outlined" aria-hidden="true">air</span>Air Quality Monitor</button>
+            <button class="nav-link" data-page="destination"><span class="material-symbols-outlined" aria-hidden="true">near_me</span>Destination Checker</button>
+            <button class="nav-link" data-page="planner"><span class="material-symbols-outlined" aria-hidden="true">calendar_month</span>Daily Planner</button>
+            <button class="nav-link" data-page="indoor"><span class="material-symbols-outlined" aria-hidden="true">home_health</span>Indoor Air Quality</button>
           </div>
           <div class="nav-group"><span class="nav-group-label">FAMILY</span>
-            <button class="nav-link" data-page="family"><span class="material-symbols-outlined">diversity_1</span>Family Members</button>
+            <button class="nav-link" data-page="family"><span class="material-symbols-outlined" aria-hidden="true">diversity_1</span>Family Members</button>
           </div>
           <div class="nav-group"><span class="nav-group-label">PREFERENCES</span>
-            <button class="nav-link" data-page="notifications"><span class="material-symbols-outlined">notifications</span>Notifications</button>
-            <button class="nav-link" data-page="settings"><span class="material-symbols-outlined">settings</span>Settings &amp; Privacy</button>
+            <button class="nav-link" data-page="notifications"><span class="material-symbols-outlined" aria-hidden="true">notifications</span>Notifications</button>
+            <button class="nav-link" data-page="settings"><span class="material-symbols-outlined" aria-hidden="true">settings</span>Settings &amp; Privacy</button>
           </div>
         </nav>
       </div>
@@ -170,7 +171,7 @@
         </div>
       </header>
       <div class="main-content">
-        <div id="page-view" aria-live="polite"></div>
+        <div id="page-view" tabindex="-1"></div>
         <footer class="app-footer"><span>UTILITYFORGE</span><span>Air-quality information is general guidance, not medical diagnosis or treatment.</span></footer>
       </div>
     </main>
@@ -178,7 +179,7 @@
 
   <dialog id="profile-dialog" class="modal-dialog">
     <form id="profile-form" method="dialog" class="modal-card">
-      <div class="modal-heading"><div><span class="eyebrow">HOUSEHOLD</span><h2 id="profile-dialog-title">Add family member</h2><p>Keep a separate profile and optional health context for each person.</p></div><button id="close-profile-dialog" class="icon-button" type="button" aria-label="Close"><span class="material-symbols-outlined">close</span></button></div>
+      <div class="modal-heading"><div><span class="eyebrow">HOUSEHOLD</span><h2 id="profile-dialog-title">Add family member</h2><p>Keep a separate profile and optional health context for each person.</p></div><button id="close-profile-dialog" class="icon-button" type="button" aria-label="Close"><span class="material-symbols-outlined" aria-hidden="true">close</span></button></div>
       <input id="profile-id" type="hidden">
       <div class="form-grid two-col">
         <div class="field"><label for="profile-name" class="field-label">Full name</label><input id="profile-name" required maxlength="80"></div>
@@ -193,6 +194,6 @@
     </form>
   </dialog>
 
-  <script src="/static/app.js" defer></script>
+  <script src="/static/app.js?v=2.2.1" defer></script>
 </body>
 </html>

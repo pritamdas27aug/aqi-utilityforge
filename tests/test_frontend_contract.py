@@ -179,3 +179,58 @@ def test_hourly_notifications_use_browser_prompt_and_ai_endpoint():
     assert "Health notes are never included in notifications." in app_js
     assert "notificationclick" in sw
     assert "utilityforge:open-notifications" in sw
+
+
+def test_ui_copy_is_provider_neutral():
+    app_js = (PROJECT / "web" / "static" / "app.js").read_text(encoding="utf-8")
+    html = (PROJECT / "web" / "index.html").read_text(encoding="utf-8")
+    backend = (PROJECT / "backend.py").read_text(encoding="utf-8")
+    assert "AI-powered" in app_js
+    assert "sent to an AI model for monitoring and analysis" in app_js
+    assert "sent to an AI model for monitoring and analysis" in backend
+    assert "Configured provider:" not in app_js
+    assert "gemini" not in app_js.casefold()
+    assert "gemini" not in html.casefold()
+    assert "function providerLabel(value)" in app_js
+    assert "Local fallback" in app_js
+
+
+def test_product_branding_copy():
+    html = (PROJECT / "web" / "index.html").read_text(encoding="utf-8")
+    app_js = (PROJECT / "web" / "static" / "app.js").read_text(encoding="utf-8")
+    readme = (PROJECT / "README.md").read_text(encoding="utf-8")
+    assert '<title>UtilityForge | Urban Air Quality Assistant</title>' in html
+    assert '<meta name="description" content="Urban Air Quality Assistant">' in html
+    assert html.count('<strong>UtilityForge</strong><small>Urban Air Quality Assistant</small>') == 2
+    assert 'APP_TITLE = \'UtilityForge | Urban Air Quality Assistant\'' in app_js
+    assert '<h1>Breathe smarter. Live healthier.</h1>' in app_js
+    assert '<h3 class="card-title">Upcoming air-quality outlook</h3>' in app_js
+    assert "escapeHtml(model.model_domain || 'CAMS model')" in app_js
+    assert "pageHeader('UtilityForge AI'" in app_js
+    assert '<strong>UtilityForge AI</strong>' in app_js
+    assert "'UtilityForge AI'" in app_js
+    assert '# UtilityForge — Urban Air Quality Assistant' in readme
+
+
+def test_ai_requests_allow_for_slow_model_responses():
+    app_js = (PROJECT / "web" / "static" / "app.js").read_text(encoding="utf-8")
+    assert "const API_TIMEOUT_MS = 45000;" in app_js
+    assert "const AI_REQUEST_TIMEOUT_MS = 6 * 60 * 1000;" in app_js
+    assert app_js.count("timeout: AI_REQUEST_TIMEOUT_MS") == 2
+    assert "api('/api/chat', { method: 'POST', timeout: AI_REQUEST_TIMEOUT_MS," in app_js
+    assert "api('/api/notifications/check', {" in app_js
+
+
+def test_frontend_handles_stale_cache_and_stale_renders():
+    app_js = (PROJECT / "web" / "static" / "app.js").read_text(encoding="utf-8")
+    css = (PROJECT / "web" / "static" / "styles.css").read_text(encoding="utf-8")
+    html = (PROJECT / "web" / "index.html").read_text(encoding="utf-8")
+    assert "const CACHED_SNAPSHOT_MAX_AGE_MS = 6 * 60 * 60 * 1000;" in app_js
+    assert "state.snapshotCachedAt = new Date(savedAt).toISOString();" in app_js
+    assert "const generation = ++state.renderGeneration;" in app_js
+    assert "if (generation !== state.renderGeneration || page !== state.activePage) return;" in app_js
+    assert "if (options.transient) {" in app_js
+    assert "transient: true" in app_js
+    assert "class=\"skip-link\"" in html
+    assert ".skip-link:focus" in css
+    assert "@media (prefers-reduced-motion: reduce)" in css

@@ -8,6 +8,9 @@ from __future__ import annotations
 
 import math
 import re
+import threading
+import time
+from collections import OrderedDict
 from typing import Any
 
 import requests
@@ -16,6 +19,40 @@ from dotenv import load_dotenv
 OPEN_METEO_GEOCODING_URL = "https://geocoding-api.open-meteo.com/v1/search"
 OPEN_METEO_AIR_URL = "https://air-quality-api.open-meteo.com/v1/air-quality"
 REQUEST_TIMEOUT = (5, 18)
+GEOCODE_CACHE_TTL_SECONDS = 6 * 60 * 60
+GEOCODE_CACHE_MAX_ENTRIES = 128
+_geocode_cache: OrderedDict[tuple[str, str], tuple[float, dict[str, Any]]] = OrderedDict()
+_geocode_cache_lock = threading.Lock()
+
+
+def clear_geocode_cache() -> None:
+    """Clear the in-process geocoder cache (used by tests and manual refreshes)."""
+    with _geocode_cache_lock:
+        _geocode_cache.clear()
+
+
+def _cached_location(city: str, state: str) -> dict[str, Any] | None:
+    key = (city.casefold(), state.casefold())
+    now = time.monotonic()
+    with _geocode_cache_lock:
+        entry = _geocode_cache.get(key)
+        if entry is None:
+            return None
+        stored_at, location = entry
+        if now - stored_at > GEOCODE_CACHE_TTL_SECONDS:
+            _geocode_cache.pop(key, None)
+            return None
+        _geocode_cache.move_to_end(key)
+        return dict(location)
+
+
+def _cache_location(city: str, state: str, location: dict[str, Any]) -> None:
+    key = (city.casefold(), state.casefold())
+    with _geocode_cache_lock:
+        _geocode_cache[key] = (time.monotonic(), dict(location))
+        _geocode_cache.move_to_end(key)
+        while len(_geocode_cache) > GEOCODE_CACHE_MAX_ENTRIES:
+            _geocode_cache.popitem(last=False)
 
 # City-centre fallbacks are deliberately limited to known Indian cities. They
 # are used only if the public geocoder is unreachable, and are labelled as such.
@@ -124,21 +161,25 @@ def find_location_coordinates(city: str, state: str = "") -> dict[str, Any]:
     if not city_clean:
         raise ValueError("Enter a city or use the current-location button before checking air quality.")
 
+    cached = _cached_location(city_clean, region_clean)
+    if cached is not None:
+        return cached
+
     queries: list[str] = []
     if region_clean:
         queries.append(f"{city_clean}, {region_clean}")
     queries.append(city_clean)
     for alias in CITY_ALIASES.get(city_clean.casefold(), []):
         queries.append(f"{alias}, {region_clean}" if region_clean else alias)
-    # Keep order but remove duplicates.
-    queries = list(dict.fromkeys(query.casefold() for query in queries))
+    # Keep order but remove duplicates without losing the caller's casing.
+    seen_queries: set[str] = set()
     query_texts: list[str] = []
     for query in queries:
-        if "," in query:
-            # Reconstruct original input casing when composing the qualified query.
-            query_texts.append(query)
-        else:
-            query_texts.append(query)
+        key = query.casefold()
+        if key in seen_queries:
+            continue
+        seen_queries.add(key)
+        query_texts.append(query)
 
     last_network_error: Exception | None = None
     wanted_name_values = {city_clean, *CITY_ALIASES.get(city_clean.casefold(), [])}
@@ -181,7 +222,7 @@ def find_location_coordinates(city: str, state: str = "") -> dict[str, Any]:
             if len(exact_matches) != 1:
                 continue
             best_match = exact_matches[0]
-        return {
+        location = {
             "name": best_match.get("name", city_clean),
             "state": best_match.get("admin1", region_clean),
             "country": best_match.get("country", ""),
@@ -192,12 +233,14 @@ def find_location_coordinates(city: str, state: str = "") -> dict[str, Any]:
             "coordinate_method": "Open-Meteo global geocoding",
             "location_note": "City-level coordinates are used to select an air-quality model grid cell. This is not street-level monitoring; nearby locations may differ.",
         }
+        _cache_location(city_clean, region_clean, location)
+        return dict(location)
 
     if last_network_error:
         fallback = _fallback_city_location(city_clean, region_clean)
         if fallback:
             return fallback
-        raise RuntimeError(f"The public global location service could not be reached: {last_network_error}") from last_network_error
+        raise RuntimeError("The public global location service could not be reached. Check your internet connection and try again.") from last_network_error
     qualifier_text = f" in {region_clean}" if region_clean else ""
     raise LookupError(f"Could not find {city_clean}{qualifier_text}. Try adding its state, province or country, or use the current-location button.")
 
@@ -249,7 +292,9 @@ def _question_location_candidates(question: str, excluded_names: list[str] | Non
 
 def find_question_location(question: str, excluded_names: list[str] | None = None) -> dict[str, str] | None:
     """Find a city mentioned in a question, accepting it only when the geocoder resolves it."""
-    for candidate in _question_location_candidates(question, excluded_names):
+    # Bound outbound geocoding so a long question cannot trigger an unbounded
+    # chain of slow network requests.
+    for candidate in _question_location_candidates(question, excluded_names)[:3]:
         try:
             location = find_location_coordinates(candidate)
         except (LookupError, ValueError, RuntimeError):
@@ -280,7 +325,7 @@ def _fetch_model_for_location(location: dict[str, Any], forecast_days: int = 2) 
     except requests.Timeout as error:
         raise RuntimeError("The global air-quality service took too long to respond. Try again shortly.") from error
     except requests.RequestException as error:
-        raise RuntimeError(f"Could not contact the global air-quality service: {error}") from error
+        raise RuntimeError("Could not contact the global air-quality service. Check your internet connection and try again.") from error
     except ValueError as error:
         raise RuntimeError("The global air-quality service returned an unreadable response.") from error
 

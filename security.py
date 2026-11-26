@@ -7,10 +7,19 @@ import hmac
 import json
 import os
 import secrets
+from functools import lru_cache
 from typing import Any
 
 from cryptography.fernet import Fernet, InvalidToken
 from dotenv import load_dotenv
+
+
+@lru_cache(maxsize=8)
+def _fernet_for_key(value: str) -> Fernet:
+    try:
+        return Fernet(value.encode("utf-8"))
+    except (ValueError, TypeError) as error:
+        raise RuntimeError("The APP_ENCRYPTION_KEY in .env is invalid. Restore the original key.") from error
 
 
 def _load_encryption_key() -> Fernet:
@@ -18,10 +27,7 @@ def _load_encryption_key() -> Fernet:
     value = os.getenv("APP_ENCRYPTION_KEY", "").strip()
     if not value:
         raise RuntimeError("The local encryption key is missing. Run: python setup_env.py")
-    try:
-        return Fernet(value.encode("utf-8"))
-    except (ValueError, TypeError) as error:
-        raise RuntimeError("The APP_ENCRYPTION_KEY in .env is invalid. Restore the original key.") from error
+    return _fernet_for_key(value)
 
 
 def encrypt_profile_details(details: dict[str, Any]) -> str:

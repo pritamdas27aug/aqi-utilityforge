@@ -2,6 +2,7 @@ import os
 import sqlite3
 from pathlib import Path
 
+import pytest
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
 
@@ -10,6 +11,20 @@ os.environ.setdefault("APP_ENCRYPTION_KEY", Fernet.generate_key().decode("utf-8"
 import backend
 import database
 from security import hash_password
+
+
+@pytest.fixture(autouse=True)
+def _clear_rate_limits():
+    for bucket in (
+        backend._AUTH_FAILURES,
+        backend._AUTH_IP_FAILURES,
+        backend._RECOVERY_REQUESTS,
+        backend._RECOVERY_IP_REQUESTS,
+        backend._CHAT_REQUESTS,
+        backend._NOTIFICATION_REQUESTS,
+    ):
+        bucket.clear()
+    yield
 
 
 RECOVERY = {
@@ -27,6 +42,24 @@ SAMPLE_SNAPSHOT = {
         "source_url": "https://open-meteo.com/en/docs/air-quality-api",
     },
 }
+
+
+def test_csrf_cookie_is_issued_only_on_html_entry_point():
+    with TestClient(backend.app) as client:
+        static = client.get("/static/app.js")
+        assert static.status_code == 200
+        assert backend.CSRF_COOKIE not in static.headers.get("set-cookie", "")
+
+        home = client.get("/")
+        assert home.status_code == 200
+        token = client.cookies.get(backend.CSRF_COOKIE)
+        assert token
+
+        for path in ("/static/app.js", "/static/styles.css", "/favicon.ico"):
+            response = client.get(path)
+            assert response.status_code in {200, 204}
+            assert backend.CSRF_COOKIE not in response.headers.get("set-cookie", "")
+        assert client.cookies.get(backend.CSRF_COOKIE) == token
 
 
 def test_end_to_end_account_session_profiles_and_app_routes(tmp_path, monkeypatch):
@@ -53,7 +86,6 @@ def test_end_to_end_account_session_profiles_and_app_routes(tmp_path, monkeypatc
 
         registration = client.post("/api/auth/register", headers=headers, json={
             "username": "test-household", "display_name": "Test Household",
-            "email": "household@example.com",
             "password": "A-strong-test-pass-123", "confirm_password": "A-strong-test-pass-123",
             "age": 34, "city": "Delhi", "state": "Delhi", "medical_notes": "",
             **RECOVERY,
@@ -251,6 +283,7 @@ def test_password_reset_flow_with_recovery_question(tmp_path, monkeypatch):
 
         changed = client.post("/api/account/recovery-question", headers=headers, json={
             "question": "What was your childhood nickname?", "answer": "Moonbeam",
+            "current_password": "New-strong-pass-456",
         })
         assert changed.status_code == 200, changed.text
         assert client.get("/api/settings-summary").json()["recovery_question"] == "What was your childhood nickname?"
@@ -299,7 +332,6 @@ def test_chat_prefers_city_mentioned_in_question(tmp_path, monkeypatch):
         headers = {"X-CSRF-Token": csrf}
         registration = client.post("/api/auth/register", headers=headers, json={
             "username": "chat-location", "display_name": "Pritam",
-            "email": "chat-location@example.com",
             "password": "A-strong-test-pass-123", "confirm_password": "A-strong-test-pass-123",
             "age": 34, "city": "Delhi", "state": "Delhi", "medical_notes": "",
             **RECOVERY,
@@ -344,7 +376,6 @@ def test_notifications_generate_ai_advice_and_store_history(tmp_path, monkeypatc
         headers = {"X-CSRF-Token": csrf}
         registration = client.post("/api/auth/register", headers=headers, json={
             "username": "notify-user", "display_name": "Pritam",
-            "email": "notify-user@example.com",
             "password": "A-strong-test-pass-123", "confirm_password": "A-strong-test-pass-123",
             "age": 34, "city": "Delhi", "state": "Delhi", "medical_notes": "asthma",
             **RECOVERY,
@@ -395,3 +426,246 @@ def test_browser_probe_routes_do_not_return_404():
         assert client.get("/favicon.ico").status_code == 204
         assert client.get("/.well-known/appspecific/com.chrome.devtools.json").status_code == 204
         assert client.get("/static/favicon.svg").status_code == 200
+
+
+def _register(client, username, password="A-strong-test-pass-123", headers=None):
+    return client.post("/api/auth/register", headers=headers, json={
+        "username": username, "display_name": username.title(),
+        "password": password, "confirm_password": password,
+        "age": 34, "city": "Delhi", "state": "Delhi", "medical_notes": "",
+        **RECOVERY,
+    })
+
+
+def test_mutating_requests_require_csrf_and_allowed_host(tmp_path, monkeypatch):
+    monkeypatch.setattr(database, "DATABASE_FILE", tmp_path / "csrf-test.db")
+    monkeypatch.setenv("APP_ENCRYPTION_KEY", Fernet.generate_key().decode("utf-8"))
+    database.initialize_database()
+    backend._AUTH_FAILURES.clear()
+
+    with TestClient(backend.app) as client:
+        assert client.get("/").status_code == 200
+        rejected = client.post("/api/auth/login", json={"username": "nobody", "password": "wrong-password"})
+        assert rejected.status_code == 403
+        assert "refresh" in rejected.json()["detail"].lower()
+
+        wrong_host = client.get("/", headers={"Host": "evil.example"})
+        assert wrong_host.status_code == 400
+
+
+def test_recovery_token_expiry_and_answer_lockout(tmp_path, monkeypatch):
+    monkeypatch.setattr(database, "DATABASE_FILE", tmp_path / "recovery-limits-test.db")
+    monkeypatch.setenv("APP_ENCRYPTION_KEY", Fernet.generate_key().decode("utf-8"))
+    database.initialize_database()
+    backend._RECOVERY_REQUESTS.clear()
+
+    with TestClient(backend.app) as client:
+        assert client.get("/").status_code == 200
+        headers = {"X-CSRF-Token": client.cookies.get("utilityforge_csrf")}
+        assert _register(client, "recovery-limits", headers=headers).status_code == 200
+
+        asked = client.post("/api/auth/recovery-question", headers=headers, json={"username": "recovery-limits"})
+        assert asked.status_code == 200, asked.text
+        token = asked.json()["reset_token"]
+        with database.database_connection() as connection:
+            connection.execute(
+                "UPDATE password_reset_tokens SET expires_at = ? WHERE owner_user_id = (SELECT id FROM users WHERE username = ?)",
+                ("2000-01-01T00:00:00+00:00", "recovery-limits"),
+            )
+        expired = client.post("/api/auth/reset-password", headers=headers, json={
+            "token": token, "answer": RECOVERY["recovery_answer"],
+            "password": "Another-strong-pass-456", "confirm_password": "Another-strong-pass-456",
+        })
+        assert expired.status_code == 400
+
+        asked_again = client.post("/api/auth/recovery-question", headers=headers, json={"username": "recovery-limits"})
+        assert asked_again.status_code == 200, asked_again.text
+        lockout_token = asked_again.json()["reset_token"]
+        for attempt in range(5):
+            wrong = client.post("/api/auth/reset-password", headers=headers, json={
+                "token": lockout_token, "answer": f"wrong answer {attempt}",
+                "password": "Another-strong-pass-456", "confirm_password": "Another-strong-pass-456",
+            })
+            assert wrong.status_code in {400, 429}
+        locked = client.post("/api/auth/reset-password", headers=headers, json={
+            "token": lockout_token, "answer": RECOVERY["recovery_answer"],
+            "password": "Another-strong-pass-456", "confirm_password": "Another-strong-pass-456",
+        })
+        assert locked.status_code == 400
+
+
+def test_profiles_are_isolated_between_accounts(tmp_path, monkeypatch):
+    monkeypatch.setattr(database, "DATABASE_FILE", tmp_path / "isolation-test.db")
+    monkeypatch.setenv("APP_ENCRYPTION_KEY", Fernet.generate_key().decode("utf-8"))
+    database.initialize_database()
+
+    with TestClient(backend.app) as client:
+        assert client.get("/").status_code == 200
+        headers = {"X-CSRF-Token": client.cookies.get("utilityforge_csrf")}
+        assert _register(client, "account-one", headers=headers).status_code == 200
+        created = client.post("/api/profiles", headers=headers, json={
+            "member_name": "Account One Child", "relationship": "Child", "age": 8,
+            "city": "Delhi", "state": "Delhi", "medical_notes": "", "gender": "Female",
+        })
+        assert created.status_code == 200, created.text
+        other_profile_id = created.json()["profile_id"]
+
+        assert _register(client, "account-two", headers=headers).status_code == 200
+        profiles = client.get("/api/profiles").json()["profiles"]
+        assert [item["is_primary"] for item in profiles] == [True]
+
+        assert client.put(f"/api/profiles/{other_profile_id}", headers=headers, json={
+            "member_name": "Stolen", "relationship": "Child", "age": 8,
+            "city": "Delhi", "state": "Delhi", "medical_notes": "", "gender": "Female",
+        }).status_code == 404
+        assert client.delete(f"/api/profiles/{other_profile_id}", headers=headers).status_code == 400
+
+
+def test_only_primary_profile_can_represent_the_owner(tmp_path, monkeypatch):
+    monkeypatch.setattr(database, "DATABASE_FILE", tmp_path / "identity-test.db")
+    monkeypatch.setenv("APP_ENCRYPTION_KEY", Fernet.generate_key().decode("utf-8"))
+    database.initialize_database()
+
+    with TestClient(backend.app) as client:
+        assert client.get("/").status_code == 200
+        headers = {"X-CSRF-Token": client.cookies.get("utilityforge_csrf")}
+        assert _register(client, "identity-owner", headers=headers).status_code == 200
+        primary = client.get("/api/profiles").json()["profiles"][0]
+
+        rejected = client.post("/api/profiles", headers=headers, json={
+            "member_name": "Impostor", "relationship": "You", "age": 20,
+            "city": "Delhi", "state": "Delhi", "medical_notes": "", "gender": "Prefer not to say",
+        })
+        assert rejected.status_code == 400
+        assert "primary profile" in rejected.json()["detail"].lower()
+
+        child = client.post("/api/profiles", headers=headers, json={
+            "member_name": "Child", "relationship": "Child", "age": 8,
+            "city": "Delhi", "state": "Delhi", "medical_notes": "", "gender": "Female",
+        })
+        assert child.status_code == 200, child.text
+        child_id = child.json()["profile_id"]
+        promoted = client.put(f"/api/profiles/{child_id}", headers=headers, json={
+            "member_name": "Child", "relationship": "You", "age": 8,
+            "city": "Delhi", "state": "Delhi", "medical_notes": "", "gender": "Female",
+        })
+        assert promoted.status_code == 400
+
+        renamed = client.put(f"/api/profiles/{primary['id']}", headers=headers, json={
+            "member_name": "Identity Owner", "relationship": "Child", "age": 34,
+            "city": "Delhi", "state": "Delhi", "medical_notes": "", "gender": "Prefer not to say",
+        })
+        assert renamed.status_code == 200, renamed.text
+        refreshed = client.get("/api/profiles").json()["profiles"]
+        owner = next(item for item in refreshed if item["id"] == primary["id"])
+        assert owner["is_primary"] is True
+        assert owner["relationship"] == "You"
+
+
+def test_recovery_question_change_requires_password_and_invalidates_old_reset(tmp_path, monkeypatch):
+    monkeypatch.setattr(database, "DATABASE_FILE", tmp_path / "recovery-change-test.db")
+    monkeypatch.setenv("APP_ENCRYPTION_KEY", Fernet.generate_key().decode("utf-8"))
+    database.initialize_database()
+
+    with TestClient(backend.app) as client:
+        assert client.get("/").status_code == 200
+        headers = {"X-CSRF-Token": client.cookies.get("utilityforge_csrf")}
+        assert _register(client, "recovery-change", headers=headers).status_code == 200
+
+        asked = client.post("/api/auth/recovery-question", headers=headers, json={"username": "recovery-change"})
+        assert asked.status_code == 200, asked.text
+        old_token = asked.json()["reset_token"]
+
+        wrong_password = client.post("/api/account/recovery-question", headers=headers, json={
+            "question": "What was your childhood nickname?", "answer": "Moonbeam",
+            "current_password": "not-the-current-password",
+        })
+        assert wrong_password.status_code == 400
+        assert "current password" in wrong_password.json()["detail"].lower()
+        assert client.get("/api/settings-summary").json()["recovery_question"] == RECOVERY["recovery_question"]
+
+        changed = client.post("/api/account/recovery-question", headers=headers, json={
+            "question": "What was your childhood nickname?", "answer": "Moonbeam",
+            "current_password": "A-strong-test-pass-123",
+        })
+        assert changed.status_code == 200, changed.text
+
+        old_reset = client.post("/api/auth/reset-password", headers=headers, json={
+            "token": old_token, "answer": RECOVERY["recovery_answer"],
+            "password": "Another-strong-pass-456", "confirm_password": "Another-strong-pass-456",
+        })
+        assert old_reset.status_code == 400
+
+
+def test_new_recovery_request_invalidates_previous_reset_session(tmp_path, monkeypatch):
+    monkeypatch.setattr(database, "DATABASE_FILE", tmp_path / "reset-single-session-test.db")
+    monkeypatch.setenv("APP_ENCRYPTION_KEY", Fernet.generate_key().decode("utf-8"))
+    database.initialize_database()
+
+    with TestClient(backend.app) as client:
+        assert client.get("/").status_code == 200
+        headers = {"X-CSRF-Token": client.cookies.get("utilityforge_csrf")}
+        assert _register(client, "reset-single", headers=headers).status_code == 200
+
+        first = client.post("/api/auth/recovery-question", headers=headers, json={"username": "reset-single"})
+        assert first.status_code == 200, first.text
+        first_token = first.json()["reset_token"]
+
+        second = client.post("/api/auth/recovery-question", headers=headers, json={"username": "reset-single"})
+        assert second.status_code == 200, second.text
+        second_token = second.json()["reset_token"]
+
+        stale = client.post("/api/auth/reset-password", headers=headers, json={
+            "token": first_token, "answer": RECOVERY["recovery_answer"],
+            "password": "Another-strong-pass-456", "confirm_password": "Another-strong-pass-456",
+        })
+        assert stale.status_code == 400
+
+        current = client.post("/api/auth/reset-password", headers=headers, json={
+            "token": second_token, "answer": RECOVERY["recovery_answer"],
+            "password": "Another-strong-pass-456", "confirm_password": "Another-strong-pass-456",
+        })
+        assert current.status_code == 200, current.text
+
+
+def test_chat_reports_local_model_health_sharing_accurately(tmp_path, monkeypatch):
+    monkeypatch.setattr(database, "DATABASE_FILE", tmp_path / "chat-sharing-test.db")
+    monkeypatch.setenv("APP_ENCRYPTION_KEY", Fernet.generate_key().decode("utf-8"))
+    database.initialize_database()
+    monkeypatch.setattr(backend, "find_question_location", lambda question, excluded: None)
+    monkeypatch.setattr(
+        backend,
+        "fetch_location_snapshot",
+        lambda city, state: {**SAMPLE_SNAPSHOT, "city": city, "state": state},
+    )
+    monkeypatch.setattr(
+        backend,
+        "generate_air_quality_answer",
+        lambda question, profile, snapshot, share: {
+            "answer": "Local model answer.",
+            "provider": "ollama",
+            "execution_mode": "local",
+            "notice": "",
+        },
+    )
+
+    with TestClient(backend.app) as client:
+        assert client.get("/").status_code == 200
+        headers = {"X-CSRF-Token": client.cookies.get("utilityforge_csrf")}
+        assert _register(client, "chat-sharing", headers=headers).status_code == 200
+        profile_id = client.get("/api/profiles").json()["profiles"][0]["id"]
+
+        shared = client.post("/api/chat", headers=headers, json={
+            "question": "Should I go for a walk?", "profile_id": profile_id,
+            "city": "Delhi", "state": "Delhi", "share_health_details": True,
+        })
+        assert shared.status_code == 200, shared.text
+        assert shared.json()["health_details_shared"] is True
+        assert shared.json()["health_details_sharing_requested"] is True
+
+        not_shared = client.post("/api/chat", headers=headers, json={
+            "question": "Should I go for a walk?", "profile_id": profile_id,
+            "city": "Delhi", "state": "Delhi", "share_health_details": False,
+        })
+        assert not_shared.status_code == 200, not_shared.text
+        assert not_shared.json()["health_details_shared"] is False

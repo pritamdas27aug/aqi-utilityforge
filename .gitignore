@@ -1,10 +1,31 @@
+# Environment secrets
+.env
+.env.*
+!.env.example
+
+# Python environment
 .venv/
+venv/
 __pycache__/
 *.py[cod]
-.env
-.DS_Store
-*.log
-data/*.db
+
+# Database and personal data
+data/
+*.db
+*.sqlite
+*.sqlite3
+*.db.backup
 data/*.db-shm
 data/*.db-wal
+
+# Testing and temporary files
 .pytest_cache/
+.coverage
+*.log
+
+# macOS
+.DS_Store
+
+# Editor files
+.vscode/
+.idea/

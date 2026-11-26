@@ -36,6 +36,13 @@ class FakeResponse:
         return self.payload
 
 
+@pytest.fixture(autouse=True)
+def _clear_geocode_cache():
+    air_quality.clear_geocode_cache()
+    yield
+    air_quality.clear_geocode_cache()
+
+
 def test_global_model_is_the_only_air_quality_source(monkeypatch):
     monkeypatch.setattr(air_quality, "find_location_coordinates", lambda city, state: MODEL_SAMPLE["location"])
     monkeypatch.setattr(air_quality, "_fetch_model_for_location", lambda location: MODEL_SAMPLE)
@@ -89,6 +96,7 @@ def test_cams_request_uses_global_domain_and_returns_hourly_outlook(monkeypatch)
     assert result["current"]["us_aqi"] == 142
     assert len(result["forecast"]) == 2
     assert result["current_category"] == "Unhealthy for sensitive groups"
+    assert result["model_domain"] == "Automatic: CAMS Europe where available, CAMS Global elsewhere"
 
 
 def test_assistant_returns_data_grounded_fallback_without_gemini_key(monkeypatch):
@@ -178,7 +186,7 @@ def test_geocoder_is_global_and_selects_country_qualified_city(monkeypatch):
     assert location["country"] == "France"
     assert location["country_code"] == "FR"
     assert location["latitude"] == pytest.approx(48.8566)
-    assert calls[0] == "paris, france"
+    assert calls[0] == "Paris, France"
 
 
 def test_geocoder_request_has_no_india_only_country_filter(monkeypatch):

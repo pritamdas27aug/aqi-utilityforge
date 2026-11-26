@@ -7,9 +7,11 @@ const state = {
   snapshotLocation: '',
   snapshotLocationLabel: '',
   currentCoordinates: null,
-  chatLocationRequested: false,
   locationSelection: null,
   snapshotIsCached: false,
+  snapshotCachedAt: null,
+  destinationResult: null,
+  renderGeneration: 0,
   autoRefreshTimer: null,
   countdownTimer: null,
   nextRefreshAt: null,
@@ -30,8 +32,15 @@ const state = {
 };
 const AUTO_REFRESH_MS = 5 * 60 * 1000;
 const NOTIFICATION_INTERVAL_MS = 60 * 60 * 1000;
+const CACHED_SNAPSHOT_MAX_AGE_MS = 6 * 60 * 60 * 1000;
+const API_TIMEOUT_MS = 45000;
+// AI answers may wait for a local model up to OLLAMA_TIMEOUT_SECONDS (300s by
+// default), so these calls need a longer budget than regular API requests.
+const AI_REQUEST_TIMEOUT_MS = 6 * 60 * 1000;
+const APP_TITLE = 'UtilityForge | Urban Air Quality Assistant';
 const notificationStorageKey = () => `utilityforge:notifications:v1:${state.user?.id ?? 'anon'}`;
 let signingOut = false;
+const toastTimers = new Set();
 
 const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
@@ -48,23 +57,35 @@ function csrfToken() {
 }
 
 async function api(path, options = {}) {
-  const headers = new Headers(options.headers || {});
-  if (options.body !== undefined) headers.set('Content-Type', 'application/json');
-  if (!['GET', 'HEAD'].includes((options.method || 'GET').toUpperCase())) {
+  const { timeout = API_TIMEOUT_MS, signal, ...requestOptions } = options;
+  const headers = new Headers(requestOptions.headers || {});
+  if (requestOptions.body !== undefined) headers.set('Content-Type', 'application/json');
+  if (!['GET', 'HEAD'].includes((requestOptions.method || 'GET').toUpperCase())) {
     headers.set('X-CSRF-Token', csrfToken());
   }
-  const response = await fetch(path, {
-    ...options,
-    headers,
-    credentials: 'same-origin',
-  });
-  const contentType = response.headers.get('content-type') || '';
-  const body = contentType.includes('application/json') ? await response.json() : await response.text();
-  if (!response.ok) {
-    const message = typeof body === 'object' && body ? (body.detail || body.message) : body;
-    throw new Error(message || `The request failed (${response.status}).`);
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeout);
+  if (signal) signal.addEventListener('abort', () => controller.abort(), { once: true });
+  try {
+    const response = await fetch(path, {
+      ...requestOptions,
+      headers,
+      credentials: 'same-origin',
+      signal: controller.signal,
+    });
+    const contentType = response.headers.get('content-type') || '';
+    const body = contentType.includes('application/json') ? await response.json() : await response.text();
+    if (!response.ok) {
+      const message = typeof body === 'object' && body ? (body.detail || body.message) : body;
+      throw new Error(message || `The request failed (${response.status}).`);
+    }
+    return body;
+  } catch (error) {
+    if (error.name === 'AbortError') throw new Error('The request took too long. Check your connection and try again.');
+    throw error;
+  } finally {
+    window.clearTimeout(timer);
   }
-  return body;
 }
 
 function toast(message, type = 'info') {
@@ -73,18 +94,36 @@ function toast(message, type = 'info') {
   item.className = `toast ${type}`;
   item.textContent = message;
   region.appendChild(item);
-  window.setTimeout(() => item.remove(), 4300);
+  const timer = window.setTimeout(() => {
+    toastTimers.delete(timer);
+    item.remove();
+  }, 4300);
+  toastTimers.add(timer);
+}
+
+function clearToasts() {
+  toastTimers.forEach(timer => window.clearTimeout(timer));
+  toastTimers.clear();
+  const region = $('#toast-region');
+  if (region) region.replaceChildren();
 }
 
 function setBusy(button, busy, label = 'Please wait…') {
   if (!button) return;
   if (busy) {
+    button.dataset.hadFocus = document.activeElement === button ? 'true' : '';
     button.dataset.originalText = button.innerHTML;
     button.disabled = true;
+    button.setAttribute('aria-busy', 'true');
     button.innerHTML = `<span class="spinner"></span><span>${escapeHtml(label)}</span>`;
   } else {
     button.disabled = false;
+    button.removeAttribute('aria-busy');
     if (button.dataset.originalText) button.innerHTML = button.dataset.originalText;
+    if (button.dataset.hadFocus === 'true' && button.isConnected) {
+      button.focus({ preventScroll: true });
+    }
+    delete button.dataset.hadFocus;
   }
 }
 
@@ -107,8 +146,8 @@ function setAuthTab(tab) {
   const loginTabActive = isLogin || isForgot || isReset;
   $('#login-tab').classList.toggle('active', loginTabActive);
   $('#register-tab').classList.toggle('active', isRegister);
-  $('#login-tab').setAttribute('aria-selected', String(loginTabActive));
-  $('#register-tab').setAttribute('aria-selected', String(isRegister));
+  $('#login-tab').setAttribute('aria-pressed', String(loginTabActive));
+  $('#register-tab').setAttribute('aria-pressed', String(isRegister));
   $('#login-form').classList.toggle('hidden', !isLogin);
   $('#forgot-password-form').classList.toggle('hidden', !isForgot);
   $('#reset-password-form').classList.toggle('hidden', !isReset);
@@ -164,6 +203,7 @@ function showAuth() {
   closeAccountMenu();
   $('#app-shell').classList.add('hidden');
   $('#auth-screen').classList.remove('hidden');
+  document.title = APP_TITLE;
   setAuthTab('login');
 }
 
@@ -172,7 +212,7 @@ function activeProfile() {
 }
 
 function isSelfProfile(profile = activeProfile()) {
-  return Boolean(profile && (profile.is_primary || String(profile.relationship || '').trim().toLowerCase() === 'you'));
+  return Boolean(profile?.is_primary);
 }
 
 function profileRelationship(profile) {
@@ -296,9 +336,21 @@ function snapshotStatus(snapshot) {
 }
 
 function locationMeta() {
-  if (state.locationSelection?.mode === 'coordinates') return 'Device location';
-  if (state.locationSelection?.mode === 'city') return 'Search result';
-  return '';
+  const base = state.locationSelection?.mode === 'coordinates'
+    ? 'Device location'
+    : state.locationSelection?.mode === 'city' ? 'Search result' : '';
+  if (state.snapshotIsCached && state.snapshotCachedAt) {
+    const savedAt = new Date(state.snapshotCachedAt);
+    if (!Number.isNaN(savedAt.getTime())) {
+      const time = savedAt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      return `${base ? `${base} · ` : ''}Saved ${time}`;
+    }
+  }
+  return base;
+}
+
+function providerLabel(value) {
+  return String(value || '').toLowerCase() === 'local_fallback' ? 'Local fallback' : 'AI model';
 }
 
 function formatCountdown(milliseconds) {
@@ -319,8 +371,6 @@ function updateRefreshCountdown() {
   countdown.textContent = text;
   countdown.hidden = !text;
   countdown.title = `Air quality refreshes automatically every 5 minutes${text ? `. ${text}` : ''}.`;
-  const status = $('#aqi-status');
-  if (status) status.setAttribute('aria-label', `${state.topbarStatus || 'No air data yet'}${text ? `. ${text}` : ''}`);
 }
 
 function noteAutoRefresh() {
@@ -355,8 +405,24 @@ async function runAutoRefresh() {
     // The load function already marked the topbar as failed; keep the saved reading visible.
   } finally {
     state.autoRefreshBusy = false;
-    noteAutoRefresh();
+    if (state.autoRefreshTimer) noteAutoRefresh();
+    else updateRefreshCountdown();
   }
+}
+
+function refreshAirQualityViews() {
+  // Auto-refresh should not rebuild pages that do not consume the air-quality
+  // snapshot, and must not wipe a field the user is currently editing.
+  if (!['overview', 'air-quality'].includes(state.activePage)) {
+    updateRefreshCountdown();
+    return;
+  }
+  const active = document.activeElement;
+  if (active && $('#page-view')?.contains(active) && ['INPUT', 'TEXTAREA', 'SELECT'].includes(active.tagName)) {
+    updateRefreshCountdown();
+    return;
+  }
+  renderCurrentPage();
 }
 
 function renderProfileSelector() {
@@ -408,10 +474,13 @@ function saveLocationSelection(selection, snapshot = state.snapshot) {
   // Store only the user-selected place and the last public air-quality response in this browser.
   // Coordinates are never sent to the account database and are not used for continuous tracking.
   try {
+    const savedAt = snapshot && state.snapshotIsCached && state.snapshotCachedAt
+      ? state.snapshotCachedAt
+      : new Date().toISOString();
     const saved = {
       ...selection,
       snapshot: snapshot || null,
-      saved_at: new Date().toISOString(),
+      saved_at: savedAt,
     };
     localStorage.setItem(locationStorageKey(), JSON.stringify(saved));
   } catch (_error) {
@@ -441,8 +510,17 @@ function restoreCachedLocationState() {
   }
 
   if (saved.snapshot && saved.snapshot.model) {
-    state.snapshot = saved.snapshot;
-    state.snapshotIsCached = true;
+    const savedAt = Date.parse(saved.saved_at || '');
+    const isFresh = Number.isFinite(savedAt) && Date.now() - savedAt <= CACHED_SNAPSHOT_MAX_AGE_MS;
+    if (isFresh) {
+      state.snapshot = saved.snapshot;
+      state.snapshotIsCached = true;
+      state.snapshotCachedAt = new Date(savedAt).toISOString();
+    } else {
+      state.snapshot = null;
+      state.snapshotIsCached = false;
+      state.snapshotCachedAt = null;
+    }
   }
   return saved;
 }
@@ -453,6 +531,7 @@ function clearSavedLocation() {
   state.currentCoordinates = null;
   state.snapshot = null;
   state.snapshotIsCached = false;
+  state.snapshotCachedAt = null;
   state.snapshotLocation = '';
   state.snapshotLocationLabel = '';
   setTopbarState({ status: 'No air data yet', tone: 'neutral', busy: false, meta: '' });
@@ -480,7 +559,19 @@ async function restorePreferredLocation() {
 }
 
 async function startSignedInSession(user) {
+  // Reset account-scoped UI state before restoring this account's saved location.
   state.user = user;
+  state.snapshot = null;
+  state.snapshotIsCached = false;
+  state.snapshotCachedAt = null;
+  state.snapshotLocation = '';
+  state.snapshotLocationLabel = '';
+  state.currentCoordinates = null;
+  state.locationSelection = null;
+  state.destinationResult = null;
+  state.chat = [];
+  state.plannerResult = null;
+  state.plannerChecks.clear();
   await loadProfiles();
   // Restore the last successful result before the background refresh begins.
   restoreCachedLocationState();
@@ -490,6 +581,13 @@ async function startSignedInSession(user) {
     setTopbarState({ status: 'Checking air data', tone: 'neutral', busy: true, meta: '' });
   }
   showApp();
+  // Notification setup does not depend on the air-quality refresh, so start it
+  // before any slow geocoding or model request.
+  restoreNotificationPreference();
+  registerNotificationWorker().then(() => {
+    if (state.notificationsEnabled) startHourlyNotifications();
+  }).catch(() => {});
+  if (state.notificationsEnabled) startHourlyNotifications();
   try {
     await restorePreferredLocation();
   } catch (error) {
@@ -511,9 +609,6 @@ async function boot() {
   try {
     const result = await api('/api/me');
     await startSignedInSession(result.user);
-    restoreNotificationPreference();
-    await registerNotificationWorker();
-    if (state.notificationsEnabled) startHourlyNotifications();
     const requestedPage = new URLSearchParams(window.location.search).get('page');
     if (requestedPage && PAGE_LABELS[requestedPage]) navigate(requestedPage);
   } catch (_error) {
@@ -676,6 +771,7 @@ async function signOut() {
   state.activeProfileId = null;
   state.snapshot = null;
   state.snapshotIsCached = false;
+  state.snapshotCachedAt = null;
   state.snapshotLocation = '';
   state.snapshotLocationLabel = '';
   state.topbarStatus = 'No air data yet';
@@ -684,9 +780,11 @@ async function signOut() {
   state.topbarMeta = '';
   state.currentCoordinates = null;
   state.locationSelection = null;
+  state.destinationResult = null;
   state.chat = [];
   state.activePage = 'overview';
   clearAuthForms();
+  clearToasts();
   showAuth();
   toast('You have signed out.', 'success');
   signingOut = false;
@@ -722,6 +820,20 @@ $('#account-settings')?.addEventListener('click', () => {
 $('#account-menu')?.addEventListener('focusout', event => {
   if (!$('#account-menu').contains(event.relatedTarget)) closeAccountMenu();
 });
+$('#account-dropdown')?.addEventListener('keydown', event => {
+  const items = $$('[role="menuitem"]', event.currentTarget);
+  if (!items.length) return;
+  const index = items.indexOf(document.activeElement);
+  let next = null;
+  if (event.key === 'ArrowDown') next = items[(index + 1 + items.length) % items.length];
+  else if (event.key === 'ArrowUp') next = items[(index - 1 + items.length) % items.length];
+  else if (event.key === 'Home') next = items[0];
+  else if (event.key === 'End') next = items[items.length - 1];
+  if (next) {
+    event.preventDefault();
+    next.focus();
+  }
+});
 document.addEventListener('click', event => {
   if (!$('#account-menu').contains(event.target)) closeAccountMenu();
 });
@@ -741,10 +853,11 @@ function navigate(page, updateHash = true) {
   state.activePage = allowed.includes(page) ? page : 'overview';
   $$('.nav-link').forEach(button => button.classList.toggle('active', button.dataset.page === state.activePage || (state.activePage === 'family' && button.dataset.page === 'family')));
   if (updateHash) history.replaceState(null, '', `#${state.activePage}`);
+  document.title = APP_TITLE;
   closeMobileNav();
   closeAccountMenu();
   renderTopbar();
-  renderCurrentPage();
+  renderCurrentPage({ focusHeading: true });
 }
 
 function isCompactLayout() {
@@ -833,6 +946,7 @@ function icon(name) { return `<span class="material-symbols-outlined" aria-hidde
 function sourceSnapshot(snapshot) {
   if (!snapshot) return '';
   const model = snapshot.model || {};
+  const isCached = snapshot === state.snapshot && state.snapshotIsCached;
   const location = model.location || snapshot.resolved_location || {};
   const locationLabel = snapshot.location_mode === 'browser_geolocation'
     ? 'Your saved device location'
@@ -853,7 +967,7 @@ function sourceSnapshot(snapshot) {
   const alertIcon = tone === 'bad' ? 'warning' : tone === 'warn' ? 'info' : tone === 'good' ? 'check_circle' : 'air';
   const alertMarkup = hasAqi ? `<div class="aqi-condition-banner ${tone}">${icon(alertIcon)}<div><strong>${escapeHtml(category)} · US AQI ${escapeHtml(modelAqi)}</strong><p>${escapeHtml(conditionCopy)}</p></div></div>` : '';
   const forecast = (model.forecast || []).filter(item => !modelTime || item.time >= modelTime).slice(0, 10);
-  const forecastMarkup = forecast.length ? `<section class="card forecast-card" style="margin-top:16px"><div class="card-title-row"><div><h3 class="card-title">Upcoming air-quality outlook</h3><p class="card-subtitle">Model forecast · US AQI scale · not station measurements</p></div><span class="pill teal">${escapeHtml(model.model_domain || 'CAMS model')}</span></div><div class="forecast-strip">${forecast.map(item => `<div class="forecast-hour"><strong>${escapeHtml((item.time || '').replace('T', ' '))}</strong><span>${item.us_aqi === null || item.us_aqi === undefined ? '—' : escapeHtml(item.us_aqi)}</span><small>US AQI</small>${item.pm2_5 === null || item.pm2_5 === undefined ? '' : `<small>PM2.5 ${escapeHtml(item.pm2_5)}</small>`}</div>`).join('')}</div></section>` : '';
+  const forecastMarkup = forecast.length ? `<section class="card forecast-card" style="margin-top:16px"><div class="card-title-row"><div><h3 class="card-title">Upcoming air-quality outlook</h3><p class="card-subtitle">Model forecast · US AQI scale · not station measurements</p></div><span class="pill teal">${escapeHtml(model.model_domain || 'CAMS model')}</span></div><div class="forecast-strip" role="region" aria-label="Air-quality forecast" tabindex="0">${forecast.map(item => `<div class="forecast-hour"><strong>${escapeHtml((item.time || '').replace('T', ' '))}</strong><span>${item.us_aqi === null || item.us_aqi === undefined ? '—' : escapeHtml(item.us_aqi)}</span><small>US AQI</small>${item.pm2_5 === null || item.pm2_5 === undefined ? '' : `<small>PM2.5 ${escapeHtml(item.pm2_5)}</small>`}</div>`).join('')}</div></section>` : '';
   const metricCards = [['PM2.5', current.pm2_5, model.current_units?.pm2_5], ['PM10', current.pm10, model.current_units?.pm10], ['NO₂', current.nitrogen_dioxide, model.current_units?.nitrogen_dioxide], ['O₃', current.ozone, model.current_units?.ozone], ['SO₂', current.sulphur_dioxide, model.current_units?.sulphur_dioxide], ['CO', current.carbon_monoxide, model.current_units?.carbon_monoxide]]
     .filter(([, value]) => value !== null && value !== undefined)
     .slice(0, 6)
@@ -861,9 +975,14 @@ function sourceSnapshot(snapshot) {
   const accuracyNote = snapshot.location_mode === 'browser_geolocation'
     ? `Device coordinates saved in this browser for refreshes${location.accuracy ? ` · reported accuracy ${Math.round(Number(location.accuracy))} m` : ''}. This is a model estimate, not an indoor reading.`
     : (model.location_note || 'A city-level model estimate. Local conditions can differ from the city-centre model point.');
+  const cachedAt = state.snapshotCachedAt ? new Date(state.snapshotCachedAt) : null;
+  const cachedLabel = cachedAt && !Number.isNaN(cachedAt.getTime()) ? cachedAt.toLocaleString() : '';
+  const cachedNote = isCached
+    ? `Showing your last saved result${cachedLabel ? ` from ${cachedLabel}` : ''} while UtilityForge checks for an update.`
+    : '';
   const modelPanel = `<section class="data-source-card model-source-card tone-${escapeHtml(tone)}">
-      <div class="data-source-head"><div><span class="eyebrow-pill">GLOBAL MODEL ESTIMATE</span><h3 style="margin-top:9px">Air quality near ${escapeHtml(locationLabel || 'the selected location')}</h3><p class="location-coordinate-note">${escapeHtml(accuracyNote)}</p></div><span class="pill ${hasAqi ? tone : 'warn'}">${hasAqi ? (state.snapshotIsCached ? 'Saved estimate · updating' : 'Estimate available') : 'No estimate'}</span></div>
-      ${hasAqi ? `<div class="model-aqi-summary ${tone}"><div><div class="metric-caption">Modelled US AQI</div><div class="metric-value model-aqi-large">${escapeHtml(modelAqi)}</div><span class="pill ${tone}">${escapeHtml(category)}</span><div class="metric-note" style="margin-top:9px">Model timestamp: ${escapeHtml(modelTime)}</div>${state.snapshotIsCached ? '<div class="cached-reading-note">Showing your last saved result while UtilityForge checks for an update.</div>' : ''}</div><div class="aqi-meter aqi-meter-${escapeHtml(tone)}"><div class="aqi-meter-inner"><strong>${escapeHtml(modelAqi)}</strong><span>US AQI</span></div></div></div>${alertMarkup}` : `<div class="empty-state"><div>${icon('cloud_off')}</div><strong>No model reading returned</strong><p>${escapeHtml(snapshot.model_error || 'The global model did not return a current value for this location. Try again shortly or choose a nearby larger city.')}</p></div>`}
+      <div class="data-source-head"><div><span class="eyebrow-pill">GLOBAL MODEL ESTIMATE</span><h3 style="margin-top:9px">Air quality near ${escapeHtml(locationLabel || 'the selected location')}</h3><p class="location-coordinate-note">${escapeHtml(accuracyNote)}</p></div><span class="pill ${hasAqi ? tone : 'warn'}">${hasAqi ? (isCached ? 'Saved estimate · updating' : 'Estimate available') : 'No estimate'}</span></div>
+      ${hasAqi ? `<div class="model-aqi-summary ${tone}"><div><div class="metric-caption">Modelled US AQI</div><div class="metric-value model-aqi-large">${escapeHtml(modelAqi)}</div><span class="pill ${tone}">${escapeHtml(category)}</span><div class="metric-note" style="margin-top:9px">Model timestamp: ${escapeHtml(modelTime)}</div>${cachedNote ? `<div class="cached-reading-note">${escapeHtml(cachedNote)}</div>` : ''}</div><div class="aqi-meter aqi-meter-${escapeHtml(tone)}"><div class="aqi-meter-inner"><strong>${escapeHtml(modelAqi)}</strong><span>US AQI</span></div></div></div>${alertMarkup}` : `<div class="empty-state"><div>${icon('cloud_off')}</div><strong>No model reading returned</strong><p>${escapeHtml(snapshot.model_error || 'The global model did not return a current value for this location. Try again shortly or choose a nearby larger city.')}</p></div>`}
       ${metricCards ? `<div class="grid grid-3 pollutant-grid">${metricCards}</div>` : ''}
       <div class="source-meta">Source: ${escapeHtml(model.source || 'Open-Meteo Air Quality API / CAMS')}. The value uses the US AQI scale; it is a model estimate, not an official national AQI or a station measurement. <a href="${escapeHtml(model.source_url || 'https://open-meteo.com/en/docs/air-quality-api')}" target="_blank" rel="noopener">Source details</a>.</div>
     </section>`;
@@ -880,16 +999,23 @@ function formatSnapshotSummary(snapshot) {
 async function loadSnapshot(city, region, options = {}) {
   const quiet = options.quiet === true || state.silentRefresh === true;
   const key = `${city.trim().toLowerCase()}|${region.trim().toLowerCase()}`;
-  if (!options.force && state.snapshot && state.snapshotLocation === key) return state.snapshot;
-  setTopbarState({ busy: true, status: 'Checking air data', tone: 'neutral' });
+  if (!options.transient && !options.force && state.snapshot && state.snapshotLocation === key) return state.snapshot;
+  if (!options.transient) setTopbarState({ busy: true, status: 'Checking air data', tone: 'neutral' });
   if (!quiet) toast(`Checking model air-quality data for ${city}, ${region}…`, 'info');
   try {
     const snapshot = await api('/api/air-quality', { method: 'POST', body: JSON.stringify({ city, state: region }) });
+    // A transient check (for example the destination page) must not replace the
+    // user's selected location or the shared air-quality snapshot.
+    if (options.transient) {
+      if (!quiet) toast('Air-quality model check completed. Review the source and timestamp.', 'success');
+      return snapshot;
+    }
     const hasCurrentEstimate = snapshot?.model?.current?.us_aqi !== null && snapshot?.model?.current?.us_aqi !== undefined;
     const hasPreviousEstimate = state.snapshot?.model?.current?.us_aqi !== null && state.snapshot?.model?.current?.us_aqi !== undefined;
     if (!(options.preserveCachedOnEmpty && !hasCurrentEstimate && hasPreviousEstimate && state.snapshotLocation === key)) {
       state.snapshot = snapshot;
       state.snapshotIsCached = false;
+      state.snapshotCachedAt = null;
     } else {
       state.snapshotIsCached = true;
       if (!quiet) toast('The latest model response had no AQI value. Keeping the last successful reading visible.', 'warning');
@@ -902,7 +1028,7 @@ async function loadSnapshot(city, region, options = {}) {
     noteAutoRefresh();
     if (options.persist !== false) saveLocationSelection(state.locationSelection, state.snapshot);
     if (!quiet) toast('Air-quality model check completed. Review the source and timestamp.', 'success');
-    renderCurrentPage();
+    if (options.render !== false) refreshAirQualityViews();
     return snapshot;
   } catch (error) {
     setTopbarState({ status: state.snapshot ? 'Saved · refresh failed' : 'Refresh failed', tone: 'bad', busy: false });
@@ -929,22 +1055,36 @@ async function loadSnapshotForCoordinates(coordinates, options = {}) {
   setTopbarState({ busy: true, status: 'Refreshing device location', tone: 'neutral', meta: locationMeta() });
   // Save the user's explicit location choice before the network request so it survives a temporary API outage.
   if (options.persist !== false && !options.quiet) saveLocationSelection(state.locationSelection, null);
-  const snapshot = await api('/api/air-quality/coordinates', { method: 'POST', body: JSON.stringify(clean) });
-  const hasCurrentEstimate = snapshot?.model?.current?.us_aqi !== null && snapshot?.model?.current?.us_aqi !== undefined;
-  if (!(options.preserveCachedOnEmpty && !hasCurrentEstimate && previousHasEstimate && previousKey === key)) {
-    state.snapshot = snapshot;
-    state.snapshotIsCached = false;
-  } else {
-    state.snapshot = previousSnapshot;
-    state.snapshotIsCached = true;
-    if (!options.quiet) toast('The latest model response had no AQI value. Keeping the last successful reading visible.', 'warning');
+  try {
+    const snapshot = await api('/api/air-quality/coordinates', { method: 'POST', body: JSON.stringify(clean) });
+    const hasCurrentEstimate = snapshot?.model?.current?.us_aqi !== null && snapshot?.model?.current?.us_aqi !== undefined;
+    if (!(options.preserveCachedOnEmpty && !hasCurrentEstimate && previousHasEstimate && previousKey === key)) {
+      state.snapshot = snapshot;
+      state.snapshotIsCached = false;
+      state.snapshotCachedAt = null;
+    } else {
+      state.snapshot = previousSnapshot;
+      state.snapshotIsCached = true;
+      if (!options.quiet) toast('The latest model response had no AQI value. Keeping the last successful reading visible.', 'warning');
+    }
+    if (options.persist !== false) saveLocationSelection(state.locationSelection, state.snapshot);
+    setTopbarState({ ...snapshotStatus(state.snapshot), meta: locationMeta() });
+    noteAutoRefresh();
+    if (options.render !== false) refreshAirQualityViews();
+    if (!options.quiet) toast('Your saved device location has been refreshed with the latest available model data.', 'success');
+    return snapshot;
+  } catch (error) {
+    if (previousKey !== key) {
+      state.snapshot = null;
+      state.snapshotIsCached = false;
+      state.snapshotCachedAt = null;
+    } else if (state.snapshot) {
+      state.snapshotIsCached = true;
+    }
+    setTopbarState({ status: state.snapshot ? 'Saved · refresh failed' : 'Refresh failed', tone: 'bad', busy: false, meta: state.snapshot ? 'Last saved' : '' });
+    if (!options.quiet) toast(error.message, 'error');
+    throw error;
   }
-  if (options.persist !== false) saveLocationSelection(state.locationSelection, state.snapshot);
-  setTopbarState({ ...snapshotStatus(state.snapshot), meta: locationMeta() });
-  noteAutoRefresh();
-  renderCurrentPage();
-  if (!options.quiet) toast('Your saved device location has been refreshed with the latest available model data.', 'success');
-  return snapshot;
 }
 
 async function refreshSelectedAirQuality(options = {}) {
@@ -975,7 +1115,7 @@ function dashboardPage() {
   const locationLabel = state.snapshotLocationLabel || `${profile.city}, ${profile.state}`;
   const action = `<button class="button button-secondary" id="use-location-dashboard">${icon('my_location')} Use my location</button><button class="button button-primary" id="refresh-dashboard">${icon('refresh')} Refresh air data</button>`;
   return `${pageHeader('HOUSEHOLD AIR-QUALITY OVERVIEW', `${greeting}, ${profile.member_name.split(' ')[0]}!`, 'Check local conditions anywhere in the world, then decide what is practical for your household.', action)}
-    <div class="dashboard-hero"><section class="welcome-panel"><span class="eyebrow-pill">YOUR FAMILY AIR-QUALITY COMPANION</span><h1>Make today a more informed air-quality day.</h1><p>Use your saved device location or search for any city worldwide. UtilityForge shows the global model estimate, pollutant values and the time of the model update.</p></section><section class="last-sync-card tone-${escapeHtml(snapshot?.model?.current_tone || 'neutral')}"><div class="sync-top">${icon('public')} SELECTED LOCATION</div><strong>${escapeHtml(locationLabel)}</strong><small>${snapshot ? formatSnapshotSummary(snapshot) : 'No air-quality check has been completed yet.'}</small><div style="margin-top:13px"><span class="pill ${hasModel ? (snapshot?.model?.current_tone || 'good') : 'warn'}">${hasModel ? 'Global model estimate available' : 'Check air quality to load data'}</span></div><p class="small muted" style="margin-top:10px">When you grant location permission, the coordinates are saved only in this browser so a refresh can request fresh air-quality data for the same place. Clear them in Settings at any time.</p></section></div>
+    <div class="dashboard-hero"><section class="welcome-panel"><span class="eyebrow-pill">YOUR FAMILY AIR-QUALITY COMPANION</span><h1>Breathe smarter. Live healthier.</h1><p>Use your saved device location or search for any city worldwide. UtilityForge shows the global model estimate, pollutant values and the time of the model update.</p></section><section class="last-sync-card tone-${escapeHtml(snapshot?.model?.current_tone || 'neutral')}"><div class="sync-top">${icon('public')} SELECTED LOCATION</div><strong>${escapeHtml(locationLabel)}</strong><small>${snapshot ? formatSnapshotSummary(snapshot) : 'No air-quality check has been completed yet.'}</small><div style="margin-top:13px"><span class="pill ${hasModel ? (snapshot?.model?.current_tone || 'good') : 'warn'}">${hasModel ? 'Global model estimate available' : 'Check air quality to load data'}</span></div><p class="small muted" style="margin-top:10px">When you grant location permission, the coordinates are saved only in this browser so a refresh can request fresh air-quality data for the same place. Clear them in Settings at any time.</p></section></div>
     ${snapshot ? sourceSnapshot(snapshot) : `<section class="card location-start-card"><div class="empty-state"><div>${icon('air')}</div><strong>Get air quality for your area</strong><p>Use the location button to request permission from your browser, or search for a city in India or anywhere else in the world.</p><div class="inline-actions"><button class="button button-primary" id="use-location-dashboard-empty">${icon('my_location')} Detect my location</button><button class="button button-secondary" data-go="air-quality">${icon('search')} Search a city</button></div></div></section>`}
     <div class="section-row"><div><h2>Practical actions for today</h2><p>General suggestions; check current local data before making plans.</p></div></div><div class="grid grid-3"><article class="recommendation-card"><span class="recommendation-icon">${icon('schedule')}</span><h3>Check before outdoor activity</h3><p>Review the latest model estimate and timestamp before exercising or planning children's outdoor activities. Conditions can vary across neighbourhoods.</p></article><article class="recommendation-card"><span class="recommendation-icon">${icon('home')}</span><h3>Reduce indoor pollution sources</h3><p>Use kitchen exhaust while cooking, avoid indoor smoking or burning, and clean settled dust with damp methods.</p></article><article class="recommendation-card"><span class="recommendation-icon">${icon('commute')}</span><h3>Plan fewer separate journeys</h3><p>Combine errands where practical and consider shared or public transport. Choose active travel only when outdoor conditions and the route are suitable.</p></article></div>
     <div class="section-row"><div><h2>Family wellness profiles</h2><p>Choose a household member to tailor your questions and daily guidance.</p></div><button class="button button-secondary" id="manage-family">${icon('group_add')} Manage family</button></div><div class="grid grid-4">${state.profiles.map(profileCardMini).join('')}</div>
@@ -992,10 +1132,22 @@ function airQualityPage() {
   const action = `<button class="button button-secondary" id="refresh-air-quality">${icon('refresh')} ${refreshLabel}</button>`;
   return `${pageHeader('AIR QUALITY MONITOR', 'Understand the air around you', 'Search for any city worldwide, or use your saved device location. Refreshing the page keeps the last selected place. ', action)}<form id="air-form" class="search-form"><div class="form-field"><label for="aqi-city">City or town</label><input id="aqi-city" value="${escapeHtml(profile.city)}" placeholder="e.g. Delhi, London, Toronto" required></div><div class="form-field"><label for="aqi-state">State / region / country</label><input id="aqi-state" value="${escapeHtml(profile.state)}" placeholder="e.g. Delhi, Ontario, Canada, France"></div><button class="button button-primary" type="submit">${icon('search')} Check latest data</button><button class="button button-secondary" id="use-location-air-quality" type="button">${icon('my_location')} Use my location</button><p class="field-hint full-span">Worldwide city search uses Open-Meteo geocoding. For cities with the same name, enter a state, province or country to narrow the result. When you approve location access, the selected coordinates are saved in this browser so future refreshes can reload data for that place. Clear saved location in Settings.</p></form><div id="aqi-results" style="margin-top:19px">${snapshot ? sourceSnapshot(snapshot) : `<div class="empty-state"><div>${icon('air')}</div><strong>No air-quality data checked yet</strong><p>Search for a city anywhere in the world, or select “Use my location” and allow your browser to share location for this check.</p></div>`}</div>`;
 }
+function localDateInputValue(date = new Date()) {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+function renderDestinationResult(result) {
+  if (!result?.snapshot) return '';
+  const dateNote = result.travelDate ? ` on ${escapeHtml(result.travelDate)}` : '';
+  const modeNote = result.mode ? ` · Travel mode: ${escapeHtml(result.mode)}` : '';
+  return `<div class="notice">${icon('fact_check')}<span>Destination check for <strong>${escapeHtml(result.city)}, ${escapeHtml(result.region)}</strong>${dateNote}${modeNote}. The result describes city-level data retrieved now, not a forecast or route exposure measurement.</span></div><div style="margin-top:15px">${sourceSnapshot(result.snapshot)}</div>`;
+}
 function destinationPage() {
   const profile = activeProfile();
-  const snapshot = state.snapshot;
-  return `${pageHeader('DESTINATION CHECKER', 'Check before you travel', 'Review available air-quality information for a destination. This is a city-level model estimate, not a route-by-route exposure measurement.')}<section class="card"><form id="destination-form" class="grid grid-2"><div class="form-field"><label for="dest-city">Destination city</label><input id="dest-city" value="${escapeHtml(profile.city)}" placeholder="e.g. Gurugram" required></div><div class="form-field"><label for="dest-state">State / region / country</label><input id="dest-state" value="${escapeHtml(profile.state)}" required></div><div class="form-field"><label for="dest-date">Travel date</label><input id="dest-date" type="date" value="${new Date().toISOString().slice(0,10)}"></div><div class="form-field"><label for="dest-mode">Travel mode</label><select id="dest-mode"><option>Not decided</option><option>Public transport</option><option>Private car</option><option>Taxi or ride-hailing</option><option>Motorcycle or scooter</option><option>Walking</option><option>Cycling</option></select></div><div class="full-span"><button class="button button-primary" type="submit">${icon('travel_explore')} Check destination air quality</button></div></form></section><div id="destination-results" style="margin-top:19px">${snapshot ? sourceSnapshot(snapshot) : `<div class="empty-state"><div>${icon('map')}</div><strong>Your destination check will appear here</strong><p>Enter the destination above. UtilityForge will query the available sources at the time you ask.</p></div>`}</div><div class="notice warning" style="margin-top:16px">${icon('info')}<span>Travel date and mode help frame your question, but the current data integration does not provide forecasts for a precise route or calculate personal exposure during the journey.</span></div>`;
+  const result = state.destinationResult;
+  return `${pageHeader('DESTINATION CHECKER', 'Check before you travel', 'Review available air-quality information for a destination. This is a city-level model estimate, not a route-by-route exposure measurement.')}<section class="card"><form id="destination-form" class="grid grid-2"><div class="form-field"><label for="dest-city">Destination city</label><input id="dest-city" value="${escapeHtml(profile.city)}" placeholder="e.g. Gurugram" required></div><div class="form-field"><label for="dest-state">State / region / country</label><input id="dest-state" value="${escapeHtml(profile.state)}" required></div><div class="form-field"><label for="dest-date">Travel date</label><input id="dest-date" type="date" value="${localDateInputValue()}"></div><div class="form-field"><label for="dest-mode">Travel mode</label><select id="dest-mode"><option>Not decided</option><option>Public transport</option><option>Private car</option><option>Taxi or ride-hailing</option><option>Motorcycle or scooter</option><option>Walking</option><option>Cycling</option></select></div><div class="full-span"><button class="button button-primary" type="submit">${icon('travel_explore')} Check destination air quality</button></div></form></section><div id="destination-results" style="margin-top:19px">${result ? renderDestinationResult(result) : `<div class="empty-state"><div>${icon('map')}</div><strong>Your destination check will appear here</strong><p>Enter the destination above. UtilityForge will query the available sources at the time you ask.</p></div>`}</div><div class="notice warning" style="margin-top:16px">${icon('info')}<span>Travel date and mode help frame your question, but the current data integration does not provide forecasts for a precise route or calculate personal exposure during the journey.</span></div>`;
 }
 
 function plannerPage() {
@@ -1092,7 +1244,7 @@ function chatPage() {
   const locationSummary = state.currentCoordinates
     ? 'Using your current location by default. Mention a city in your question to check that city instead.'
     : `Using ${locationLabel} by default. Mention a city in your question to check that city instead.`;
-  return `${pageHeader('UTILITYFORGE AI', 'Ask about the air around you', 'Ask about a place, an outdoor activity, commuting or practical home precautions. The assistant uses the available global model estimate and explains its limits.', chatLocationAction)}<div class="chat-location-summary">${icon('location_on')}<span>${escapeHtml(locationSummary)}</span></div><div class="notice warning" style="margin-bottom:15px">${icon('privacy_tip')}<span>Your question and public air-quality context are sent to an AI model for monitoring and analysis. <span id="chat-privacy-owner">${escapeHtml(chatPrivacyOwner(profile))} age and health notes are included only when you explicitly select the sharing option for this question.</span> If you use current location, coordinates are sent to Open-Meteo for that one-time data check and are not saved to your profile. Do not enter medical record numbers or other highly sensitive details.</span></div><div class="chat-layout"><aside class="chat-sidebar"><button id="new-chat" class="button button-primary">${icon('add')} New question</button><div class="chat-sidebar-title">SUGGESTED QUESTIONS</div><button class="chat-shortcut" data-prompt="What air-quality information should I check before travelling tomorrow morning?">I'm travelling tomorrow. What should I check?</button><button id="chat-outdoor-shortcut" class="chat-shortcut" data-prompt="${escapeHtml(outdoorPrompt)}">${chatOutdoorLabel(profile)}</button><button class="chat-shortcut" data-prompt="How can I reduce common indoor sources of air pollution at home?">How can I improve indoor air?</button><button class="chat-shortcut" data-prompt="Explain today's AQI estimate and what precautions are reasonable today.">Explain today's AQI estimate.</button></aside><section class="chat-main"><div class="chat-heading"><div><strong>UtilityForge Assistant</strong><small>General air-quality information, not medical diagnosis or treatment</small></div><span class="pill teal">AI-powered</span></div><div id="chat-messages" class="chat-messages">${state.chat.length ? state.chat.map(renderChatBubble).join('') : `<div class="empty-state"><div>${icon('chat_spark')}</div><strong>What would you like to understand?</strong><p>Choose a suggested question or type your own. Select the person whose circumstances should guide the answer.</p></div>`}</div><form id="chat-form" class="chat-composer"><div class="chat-context"><div class="form-field"><label id="chat-profile-label" for="chat-profile">${selfSelected ? 'You' : 'Family member'}</label><select id="chat-profile">${state.profiles.map(item => `<option value="${item.id}" ${item.id === profile.id ? 'selected' : ''}>${escapeHtml(item.member_name)}${isSelfProfile(item) ? ' (you)' : ''}</option>`).join('')}</select></div></div><div class="chat-input-row"><textarea id="chat-question" placeholder="Ask about the air around you, or mention a city in your question…" rows="2" required></textarea><button class="button button-primary" type="submit" aria-label="Send question">${icon('send')}</button></div><label class="chat-consent"><input id="share-health" type="checkbox"><span id="chat-consent-text">${escapeHtml(chatConsentText(profile))}</span></label></form></section></div>`;
+  return `${pageHeader('UtilityForge AI', 'Ask about the air around you', 'Ask about a place, an outdoor activity, commuting or practical home precautions. The assistant uses the available global model estimate and explains its limits.', chatLocationAction)}<div class="chat-location-summary">${icon('location_on')}<span>${escapeHtml(locationSummary)}</span></div><div class="notice warning" style="margin-bottom:15px">${icon('privacy_tip')}<span>Your question and public air-quality context are sent to an AI model for monitoring and analysis. <span id="chat-privacy-owner">${escapeHtml(chatPrivacyOwner(profile))} age and health notes are included only when you explicitly select the sharing option for this question.</span> If you use current location, coordinates are sent to Open-Meteo for that one-time data check and are not saved to your profile. Do not enter medical record numbers or other highly sensitive details.</span></div><div class="chat-layout"><aside class="chat-sidebar"><button id="new-chat" class="button button-primary">${icon('add')} New question</button><div class="chat-sidebar-title">SUGGESTED QUESTIONS</div><button class="chat-shortcut" data-prompt="What air-quality information should I check before travelling tomorrow morning?">I'm travelling tomorrow. What should I check?</button><button id="chat-outdoor-shortcut" class="chat-shortcut" data-prompt="${escapeHtml(outdoorPrompt)}">${chatOutdoorLabel(profile)}</button><button class="chat-shortcut" data-prompt="How can I reduce common indoor sources of air pollution at home?">How can I improve indoor air?</button><button class="chat-shortcut" data-prompt="Explain today's AQI estimate and what precautions are reasonable today.">Explain today's AQI estimate.</button></aside><section class="chat-main"><div class="chat-heading"><div><strong>UtilityForge AI</strong><small>General air-quality information, not medical diagnosis or treatment</small></div><span class="pill teal">AI-powered</span></div><div id="chat-messages" class="chat-messages" role="log" aria-label="Conversation" tabindex="0">${state.chat.length ? state.chat.map(renderChatBubble).join('') : `<div class="empty-state"><div>${icon('chat_spark')}</div><strong>What would you like to understand?</strong><p>Choose a suggested question or type your own. Select the person whose circumstances should guide the answer.</p></div>`}</div><form id="chat-form" class="chat-composer"><div class="chat-context"><div class="form-field"><label id="chat-profile-label" for="chat-profile">${selfSelected ? 'You' : 'Family member'}</label><select id="chat-profile">${state.profiles.map(item => `<option value="${item.id}" ${item.id === profile.id ? 'selected' : ''}>${escapeHtml(item.member_name)}${isSelfProfile(item) ? ' (you)' : ''}</option>`).join('')}</select></div></div><div class="chat-input-row"><textarea id="chat-question" aria-label="Your air-quality question" placeholder="Ask about the air around you, or mention a city in your question…" rows="2" required></textarea><button class="button button-primary" type="submit" aria-label="Send question">${icon('send')}</button></div><label class="chat-consent"><input id="share-health" type="checkbox"><span id="chat-consent-text">${escapeHtml(chatConsentText(profile))}</span></label></form></section></div>`;
 }
 
 const ASSISTANT_SECTION_LABELS = new Set([
@@ -1217,11 +1369,11 @@ function formatAssistantText(text) {
 }
 
 function renderChatBubble(message) {
-  return `<div class="chat-bubble ${message.role === 'user' ? 'user' : 'assistant'}"><span class="bubble-label">${message.role === 'user' ? 'YOU' : 'UTILITYFORGE AI'}</span>${formatAssistantText(message.text)}</div>`;
+  return `<div class="chat-bubble ${message.role === 'user' ? 'user' : 'assistant'}"><span class="bubble-label">${message.role === 'user' ? 'YOU' : 'UtilityForge AI'}</span>${formatAssistantText(message.text)}</div>`;
 }
 
 function familyPage() {
-  const cards = state.profiles.map(profile => `<article class="profile-card"><div class="profile-card-top"><div class="avatar">${escapeHtml(profile.member_name.slice(0,1).toUpperCase())}</div><div style="flex:1;min-width:0"><strong>${escapeHtml(profile.member_name)}</strong><small>${escapeHtml(profileRelationship(profile))} · ${escapeHtml(profile.age)} years old · ${escapeHtml(profile.gender || 'Gender not specified')} ${profile.is_primary ? '· Primary profile' : ''}</small></div>${profile.is_primary ? '<span class="pill good">Primary</span>' : ''}</div><div class="profile-card-content"><div class="profile-location">${icon('location_on')} ${escapeHtml(profile.city)}, ${escapeHtml(profile.state)}</div><div class="profile-health"><strong>Optional health notes</strong>${profile.medical_notes ? escapeHtml(profile.medical_notes) : 'No health notes provided.'}</div></div><div class="profile-card-footer"><button data-edit-profile="${profile.id}">${icon('edit')} Edit details</button>${profile.is_primary ? '<span class="small muted">Account owner</span>' : `<button data-remove-profile="${profile.id}" class="danger-link">Remove member</button>`}</div></article>`).join('');
+  const cards = state.profiles.map(profile => `<article class="profile-card"><div class="profile-card-top"><div class="avatar">${escapeHtml(profile.member_name.slice(0,1).toUpperCase())}</div><div style="flex:1;min-width:0"><strong>${escapeHtml(profile.member_name)}</strong><small>${escapeHtml(profileRelationship(profile))} · ${escapeHtml(profile.age)} years old · ${escapeHtml(profile.gender || 'Gender not specified')} ${profile.is_primary ? '· Primary profile' : ''}</small></div>${profile.is_primary ? '<span class="pill good">Primary</span>' : ''}</div><div class="profile-card-content"><div class="profile-location">${icon('location_on')} ${escapeHtml(profile.city)}, ${escapeHtml(profile.state)}</div><div class="profile-health"><strong>Optional health notes</strong>${profile.medical_notes ? escapeHtml(profile.medical_notes) : 'No health notes provided.'}</div></div><div class="profile-card-footer"><button type="button" data-edit-profile="${profile.id}">${icon('edit')} Edit details</button>${profile.is_primary ? '<span class="small muted">Account owner</span>' : `<button type="button" data-remove-profile="${profile.id}" class="danger-link">Remove member</button>`}</div></article>`).join('');
   return `${pageHeader('FAMILY MEMBERS', 'Your household, one place', 'Create a separate age, location and optional health-notes profile for each family member.', `<button class="button button-primary" id="add-family">${icon('person_add')} Add family member</button>`)}<div class="notice">${icon('lock')}<span>Family profile details are encrypted in the local SQLite database. Health notes are not sent to the AI unless you enable the separate sharing option in the chat.</span></div><div class="section-row"><div><h2>Family members</h2><p>${state.profiles.length} profile${state.profiles.length === 1 ? '' : 's'} in this household</p></div></div><div class="grid grid-3">${cards}</div>`;
 }
 
@@ -1288,6 +1440,7 @@ async function generateHourlyNotification(options = {}) {
     const selection = state.locationSelection?.mode === 'city' ? state.locationSelection : null;
     const result = await api('/api/notifications/check', {
       method: 'POST',
+      timeout: AI_REQUEST_TIMEOUT_MS,
       body: JSON.stringify({
         profile_id: activeProfile()?.id ?? null,
         city: selection?.city || '',
@@ -1343,7 +1496,8 @@ function disableBrowserNotifications() {
 
 async function notificationsPage() {
   let items = [];
-  try { items = (await api('/api/notifications')).notifications || []; } catch (_error) {}
+  let loadError = '';
+  try { items = (await api('/api/notifications')).notifications || []; } catch (error) { loadError = error.message; }
   const permission = notificationPermission();
   let control;
   if (permission === 'unsupported') {
@@ -1356,16 +1510,20 @@ async function notificationsPage() {
     control = `<div class="notice">${icon('notifications')}<span>Allow browser notifications to receive hourly air-quality guidance: whether it is reasonable to go outside, when a mask is advisable, and precautions to reduce exposure at home.</span><div class="inline-actions" style="margin-top:10px"><button id="enable-notifications" class="button button-primary" type="button">${icon('notifications_active')} Enable browser notifications</button></div></div>`;
   }
   const history = items.length
-    ? `<div class="notification-list">${items.map(item => `<article class="notification-item ${item.is_read ? '' : 'unread'}"><div class="notification-item-top"><strong>${escapeHtml(item.title)}</strong><span class="pill ${item.is_read ? 'neutral' : 'teal'}">${item.is_read ? 'Read' : 'New'}</span></div><p>${escapeHtml(item.body)}</p><div class="notification-item-meta">${icon('location_on')} ${escapeHtml(item.location_label || 'Selected location')} · ${escapeHtml(item.category || 'Category unavailable')} · ${escapeHtml(String(item.provider || 'AI').replace(/_/g, ' '))} · ${escapeHtml(item.created_at || '')}</div></article>`).join('')}</div>`
+    ? `<div class="notification-list">${items.map(item => `<article class="notification-item ${item.is_read ? '' : 'unread'}"><div class="notification-item-top"><strong>${escapeHtml(item.title)}</strong><span class="pill ${item.is_read ? 'neutral' : 'teal'}">${item.is_read ? 'Read' : 'New'}</span></div><p>${escapeHtml(item.body)}</p><div class="notification-item-meta">${icon('location_on')} ${escapeHtml(item.location_label || 'Selected location')} · ${escapeHtml(item.category || 'Category unavailable')} · ${escapeHtml(providerLabel(item.provider))} · ${escapeHtml(item.created_at || '')}</div></article>`).join('')}</div>`
     : `<div class="empty-state"><div>${icon('notifications_none')}</div><strong>No updates yet</strong><p>Enable notifications to receive your first AI-generated air-quality update.</p></div>`;
-  return `${pageHeader('NOTIFICATIONS', 'Hourly air-quality guidance', 'AI-generated updates from the AQI UtilityForge is already fetching for your selected location.')}<section class="card">${control}</section><section class="card" style="margin-top:17px"><div class="card-title-row"><h2 class="card-title">${icon('history')} Update history</h2>${items.some(item => !item.is_read) ? '<button id="notifications-read-all" class="button button-secondary" type="button">Mark all read</button>' : ''}</div>${history}</section><div class="notice warning" style="margin-top:17px">${icon('info')}<span>Hourly updates are delivered while this app tab is open. Closing the tab stops them; this local prototype does not use a background push service. Health notes are never included in notifications.</span></div>`;
+  const errorNotice = loadError
+    ? `<div class="notice danger" style="margin-bottom:17px">${icon('error')}<span>Could not load notification history: ${escapeHtml(loadError)}</span><button id="retry-notifications" class="button button-secondary" type="button">Retry</button></div>`
+    : '';
+  return `${pageHeader('NOTIFICATIONS', 'Hourly air-quality guidance', 'AI-generated updates based on the air-quality data UtilityForge is already refreshing for your selected location.')}${errorNotice}<section class="card">${control}</section><section class="card" style="margin-top:17px"><div class="card-title-row"><h2 class="card-title">${icon('history')} Update history</h2>${items.some(item => !item.is_read) ? '<button id="notifications-read-all" class="button button-secondary" type="button">Mark all read</button>' : ''}</div>${history}</section><div class="notice warning" style="margin-top:17px">${icon('info')}<span>Hourly updates are delivered while this app tab is open. Closing the tab stops them; this local prototype does not use a background push service. Health notes are never included in notifications.</span></div>`;
 }
 
 async function settingsPage() {
   let settings = null;
   let integrations = null;
-  try { settings = await api('/api/settings-summary'); } catch (_error) {}
-  try { integrations = await api('/api/status'); } catch (_error) {}
+  let settingsError = '';
+  try { settings = await api('/api/settings-summary'); } catch (error) { settingsError = error.message; }
+  try { integrations = await api('/api/status'); } catch (error) { settingsError = settingsError || error.message; }
   const entries = [
     ['database', 'Stored on this computer', settings?.storage || 'Account and family profile data are kept locally.'],
     ['password', 'Password protection', settings?.passwords || 'Passwords are stored as salted password hashes.'],
@@ -1375,34 +1533,50 @@ async function settingsPage() {
     ['info', 'Prototype limitations', settings?.prototype || 'This application is not a medical device or a production enterprise identity service.'],
   ];
   const aiConfigured = Boolean(integrations?.assistant?.configured);
-  const aiProvider = String(integrations?.assistant?.provider || 'AI').replace(/[_-]/g, ' ').replace(/\b\w/g, char => char.toUpperCase());
   const indoorConfigured = integrations?.indoor_monitoring?.home_assistant_configured;
-  const integrationsCard = `<section class="card" style="margin-top:17px"><div class="card-title-row"><h2 class="card-title">${icon('hub')} Data and AI connections</h2></div><div class="setting-row">${icon('air')}<div><strong>Open-Meteo / CAMS global air-quality model</strong><p>Worldwide city and current-location checks without a personal API key. Values are model estimates using the US AQI scale.</p><span class="pill good">Enabled</span></div></div><div class="setting-row">${icon('sensors')}<div><strong>Indoor / vehicle sensors</strong><p>${indoorConfigured ? 'Home Assistant sensor mapping is configured. UtilityForge can read the configured PM2.5, PM10 and device-AQI entities.' : 'No smart-device bridge is configured. You can record readings manually; automatic readings need a compatible sensor integration.'}</p><span class="pill ${indoorConfigured ? 'good' : 'neutral'}">${indoorConfigured ? 'Home Assistant configured' : 'Manual readings available'}</span></div></div><div class="setting-row">${icon('my_location')}<div><strong>Saved device location</strong><p>When you grant browser permission, the last selected coordinates are saved locally in this browser so refreshing the page can request fresh model data for the same place.</p><button id="clear-saved-location" class="button button-secondary" type="button" style="margin-top:9px">Clear saved location</button></div></div><div class="setting-row">${icon('auto_awesome')}<div><strong>AI assistant</strong><p>${aiConfigured ? `Configured provider: ${escapeHtml(aiProvider)} · model: ${escapeHtml(integrations?.assistant?.model || 'configured model')}. If the AI model is temporarily unavailable, the app can prepare a clearly labelled local fallback answer.` : 'No cloud AI provider key is configured. The assistant will provide a clearly labelled local fallback from available data.'}</p><span class="pill ${aiConfigured ? 'good' : 'warn'}">${aiConfigured ? 'AI provider configured' : 'Local fallback available'}</span></div></div></section>`;
+  const integrationsCard = `<section class="card" style="margin-top:17px"><div class="card-title-row"><h2 class="card-title">${icon('hub')} Data and AI connections</h2></div><div class="setting-row">${icon('air')}<div><strong>Open-Meteo / CAMS global air-quality model</strong><p>Worldwide city and current-location checks without a personal API key. Values are model estimates using the US AQI scale.</p><span class="pill good">Enabled</span></div></div><div class="setting-row">${icon('sensors')}<div><strong>Indoor / vehicle sensors</strong><p>${indoorConfigured ? 'Home Assistant sensor mapping is configured. UtilityForge can read the configured PM2.5, PM10 and device-AQI entities.' : 'No smart-device bridge is configured. You can record readings manually; automatic readings need a compatible sensor integration.'}</p><span class="pill ${indoorConfigured ? 'good' : 'neutral'}">${indoorConfigured ? 'Home Assistant configured' : 'Manual readings available'}</span></div></div><div class="setting-row">${icon('my_location')}<div><strong>Saved device location</strong><p>When you grant browser permission, the last selected coordinates are saved locally in this browser so refreshing the page can request fresh model data for the same place.</p><button id="clear-saved-location" class="button button-secondary" type="button" style="margin-top:9px">Clear saved location</button></div></div><div class="setting-row">${icon('auto_awesome')}<div><strong>AI assistant</strong><p>${aiConfigured ? 'A configured AI provider is available. If the AI model is temporarily unavailable, the app can prepare a clearly labelled local fallback answer.' : 'No cloud AI provider key is configured. The assistant will provide a clearly labelled local fallback from available data.'}</p><span class="pill ${aiConfigured ? 'good' : 'warn'}">${aiConfigured ? 'AI provider configured' : 'Local fallback available'}</span></div></div></section>`;
   const recoveryQuestion = String(settings?.recovery_question || '');
-  const recoveryQuestionCard = `<section class="card" style="margin-top:17px"><div class="card-title-row"><h2 class="card-title">${icon('help')} Recovery question</h2></div><div class="setting-row">${icon('question_answer')}<div><strong>${recoveryQuestion ? escapeHtml(recoveryQuestion) : 'Set a recovery question'}</strong><p>Used only when you forget your password. Choose an answer you will remember; it is stored as a salted hash, not plain text.</p><form id="recovery-question-form" class="inline-form"><input id="recovery-question" name="question" type="text" value="${escapeHtml(recoveryQuestion)}" placeholder="e.g. What was your first pet's name?" required minlength="5" maxlength="200"><input id="recovery-answer" name="answer" type="text" placeholder="New answer" autocomplete="off" required minlength="2" maxlength="200"><button class="button button-primary" type="submit">Save question</button></form><small id="recovery-question-status" class="small muted">${recoveryQuestion ? 'Saving again replaces both the question and the answer.' : 'Add one before using “Forgot your password?”.'}</small></div></div></section>`;
-  return `${pageHeader('PREFERENCES', 'Settings & privacy', 'Understand where information is stored and what leaves this computer.')}<div class="grid grid-2"><section class="card"><div class="card-title-row"><h2 class="card-title">${icon('security')} Account and data</h2></div>${entries.slice(0,4).map(([symbol,title,body]) => `<div class="setting-row">${icon(symbol)}<div><strong>${escapeHtml(title)}</strong><p>${escapeHtml(body)}</p></div></div>`).join('')}</section><section class="card"><div class="card-title-row"><h2 class="card-title">${icon('privacy_tip')} Privacy and AI</h2></div>${entries.slice(4).map(([symbol,title,body]) => `<div class="setting-row">${icon(symbol)}<div><strong>${escapeHtml(title)}</strong><p>${escapeHtml(body)}</p></div></div>`).join('')}<div class="setting-row">${icon('logout')}<div><strong>Sign out</strong><p>End the current browser session on this device.</p><button class="button button-secondary" id="settings-signout" style="margin-top:9px">Sign out</button></div></div></section></div>${recoveryQuestionCard}${integrationsCard}<div class="notice warning" style="margin-top:17px">${icon('warning')}<span>Do not expose this local prototype directly to the public internet or use it for emergency decisions. Keep a secure backup of your original .env file, especially APP_ENCRYPTION_KEY.</span></div>`;
+  const settingsErrorNotice = settingsError
+    ? `<div class="notice danger" style="margin-bottom:17px">${icon('error')}<span>Some settings could not be loaded: ${escapeHtml(settingsError)}</span><button id="retry-settings" class="button button-secondary" type="button">Retry</button></div>`
+    : '';
+  const recoveryQuestionCard = `<section class="card" style="margin-top:17px"><div class="card-title-row"><h2 class="card-title">${icon('help')} Recovery question</h2></div><div class="setting-row">${icon('question_answer')}<div><strong>${recoveryQuestion ? escapeHtml(recoveryQuestion) : 'Set a recovery question'}</strong><p>Used only when you forget your password. Choose an answer you will remember; it is stored as a salted hash, not plain text.</p><form id="recovery-question-form" class="inline-form"><label class="sr-only" for="recovery-question">Recovery question</label><input id="recovery-question" name="question" type="text" value="${escapeHtml(recoveryQuestion)}" placeholder="e.g. What was your first pet's name?" required minlength="5" maxlength="200"><label class="sr-only" for="recovery-answer">New recovery answer</label><input id="recovery-answer" name="answer" type="text" placeholder="New answer" autocomplete="off" required minlength="2" maxlength="200"><label class="sr-only" for="recovery-current-password">Current password</label><input id="recovery-current-password" name="current_password" type="password" placeholder="Current password" autocomplete="current-password" required><button class="button button-primary" type="submit">Save question</button></form><small id="recovery-question-status" class="small muted" role="status">${recoveryQuestion ? 'Saving again replaces both the question and the answer.' : 'Add one before using “Forgot your password?”.'}</small></div></div></section>`;
+  return `${pageHeader('PREFERENCES', 'Settings & privacy', 'Understand where information is stored and what leaves this computer.')}${settingsErrorNotice}<div class="grid grid-2"><section class="card"><div class="card-title-row"><h2 class="card-title">${icon('security')} Account and data</h2></div>${entries.slice(0,4).map(([symbol,title,body]) => `<div class="setting-row">${icon(symbol)}<div><strong>${escapeHtml(title)}</strong><p>${escapeHtml(body)}</p></div></div>`).join('')}</section><section class="card"><div class="card-title-row"><h2 class="card-title">${icon('privacy_tip')} Privacy and AI</h2></div>${entries.slice(4).map(([symbol,title,body]) => `<div class="setting-row">${icon(symbol)}<div><strong>${escapeHtml(title)}</strong><p>${escapeHtml(body)}</p></div></div>`).join('')}<div class="setting-row">${icon('logout')}<div><strong>Sign out</strong><p>End the current browser session on this device.</p><button class="button button-secondary" id="settings-signout" type="button" style="margin-top:9px">Sign out</button></div></div></section></div>${recoveryQuestionCard}${integrationsCard}<div class="notice warning" style="margin-top:17px">${icon('warning')}<span>Do not expose this local prototype directly to the public internet or use it for emergency decisions. Keep a secure backup of your original .env file, especially APP_ENCRYPTION_KEY.</span></div>`;
 }
 
-async function renderCurrentPage() {
+async function renderCurrentPage(options = {}) {
   const view = $('#page-view');
   if (!view || !state.user) return;
   const page = state.activePage;
+  const generation = ++state.renderGeneration;
   view.innerHTML = '<div class="loading"><span class="spinner"></span>Loading UtilityForge…</div>';
   try {
-    if (page === 'overview') view.innerHTML = dashboardPage();
-    else if (page === 'air-quality') view.innerHTML = airQualityPage();
-    else if (page === 'destination') view.innerHTML = destinationPage();
-    else if (page === 'planner') view.innerHTML = plannerPage();
-    else if (page === 'indoor') view.innerHTML = indoorPage();
-    else if (page === 'chat') view.innerHTML = chatPage();
-    else if (page === 'family') view.innerHTML = familyPage();
-    else if (page === 'notifications') view.innerHTML = await notificationsPage();
-    else if (page === 'settings') view.innerHTML = await settingsPage();
+    let markup;
+    if (page === 'overview') markup = dashboardPage();
+    else if (page === 'air-quality') markup = airQualityPage();
+    else if (page === 'destination') markup = destinationPage();
+    else if (page === 'planner') markup = plannerPage();
+    else if (page === 'indoor') markup = indoorPage();
+    else if (page === 'chat') markup = chatPage();
+    else if (page === 'family') markup = familyPage();
+    else if (page === 'notifications') markup = await notificationsPage();
+    else if (page === 'settings') markup = await settingsPage();
+    else markup = dashboardPage();
+    // A slower page fetch must not overwrite a newer navigation.
+    if (generation !== state.renderGeneration || page !== state.activePage) return;
+    view.innerHTML = markup;
     bindPageEvents();
     if (page === 'indoor') { loadIndoorGuidance(); loadIndoorReadings(); loadHomeAssistantReadings(); }
     if (page === 'planner' && state.plannerResult) bindPlannerChecks();
     if (page === 'chat') scrollChatToBottom();
+    if (options.focusHeading) {
+      const heading = view.querySelector('h1');
+      if (heading) {
+        heading.setAttribute('tabindex', '-1');
+        heading.focus({ preventScroll: true });
+      }
+    }
   } catch (error) {
+    if (generation !== state.renderGeneration || page !== state.activePage) return;
     view.innerHTML = `<div class="notice danger">${icon('error')}<span>${escapeHtml(error.message)}</span></div>`;
   }
 }
@@ -1449,6 +1623,14 @@ async function checkBrowserLocation(button) {
   } finally {
     setBusy(button.isConnected ? button : null, false);
   }
+  // The chat page is not re-rendered by the air-quality refresh (to preserve a
+  // typed question), so update its location status directly.
+  if (state.activePage === 'chat' && state.currentCoordinates) {
+    const summary = $('.chat-location-summary span');
+    if (summary) summary.textContent = 'Using your current location by default. Mention a city in your question to check that city instead.';
+    const chatLocationButton = $('#use-location-chat');
+    if (chatLocationButton) chatLocationButton.innerHTML = `${icon('my_location')} Refresh my location`;
+  }
 }
 
 function bindPageEvents() {
@@ -1483,6 +1665,8 @@ function bindPageEvents() {
       renderCurrentPage();
     } catch (error) { toast(error.message, 'error'); }
   });
+  $('#retry-notifications')?.addEventListener('click', () => renderCurrentPage());
+  $('#retry-settings')?.addEventListener('click', () => renderCurrentPage());
   $('#recovery-question-form')?.addEventListener('submit', async event => {
     event.preventDefault();
     const formElement = event.currentTarget;
@@ -1490,18 +1674,19 @@ function bindPageEvents() {
     const form = new FormData(formElement);
     const questionInput = $('#recovery-question');
     const answerInput = $('#recovery-answer');
+    const passwordInput = $('#recovery-current-password');
     const status = $('#recovery-question-status');
     setBusy(button, true, 'Saving');
     try {
       const result = await api('/api/account/recovery-question', {
         method: 'POST',
-        body: JSON.stringify({ question: form.get('question'), answer: form.get('answer') }),
+        body: JSON.stringify({ question: form.get('question'), answer: form.get('answer'), current_password: form.get('current_password') }),
       });
       if (questionInput) questionInput.value = result.question;
       if (answerInput) answerInput.value = '';
+      if (passwordInput) passwordInput.value = '';
       if (status) status.textContent = result.message;
       toast(result.message, 'success');
-      renderCurrentPage();
     } catch (error) {
       if (status) status.textContent = error.message;
       toast(error.message, 'error');
@@ -1517,7 +1702,7 @@ function bindPageEvents() {
     const button = $('button[type="submit"]', event.currentTarget);
     setBusy(button, true, 'Checking sources');
     try {
-      const snapshot = await loadSnapshot(city, region, { force: true });
+      const snapshot = await loadSnapshot(city, region, { force: true, render: false });
       const target = $('#aqi-results'); if (target) target.innerHTML = sourceSnapshot(snapshot);
     } catch (error) {
       const target = $('#aqi-results'); if (target) target.innerHTML = `<div class="notice danger">${icon('error')}<span>${escapeHtml(error.message)}</span></div>`;
@@ -1530,11 +1715,12 @@ function bindPageEvents() {
     const button = $('button[type="submit"]', event.currentTarget);
     setBusy(button, true, 'Checking destination');
     try {
-      const snapshot = await loadSnapshot(city, region, { force: true });
+      const snapshot = await loadSnapshot(city, region, { force: true, render: false, transient: true });
       const travelDate = $('#dest-date').value;
       const mode = $('#dest-mode').value;
+      state.destinationResult = { snapshot, city, region, travelDate, mode };
       const target = $('#destination-results');
-      if (target) target.innerHTML = `<div class="notice">${icon('fact_check')}<span>Destination check for <strong>${escapeHtml(city)}, ${escapeHtml(region)}</strong>${travelDate ? ` on ${escapeHtml(travelDate)}` : ''} · Travel mode: ${escapeHtml(mode)}. The result describes city-level data retrieved now, not a forecast or route exposure measurement.</span></div><div style="margin-top:15px">${sourceSnapshot(snapshot)}</div>`;
+      if (target) target.innerHTML = renderDestinationResult(state.destinationResult);
     } catch (error) {
       const target = $('#destination-results'); if (target) target.innerHTML = `<div class="notice danger">${icon('error')}<span>${escapeHtml(error.message)}</span></div>`;
     } finally { setBusy(button, false); }
@@ -1637,21 +1823,10 @@ function bindPlannerChecks() {
 }
 
 async function ensureChatLocation() {
-  if (state.currentCoordinates || state.chatLocationRequested) return;
-  state.chatLocationRequested = true;
-  try {
-    const position = await browserPosition();
-    const coordinates = {
-      latitude: position.coords.latitude,
-      longitude: position.coords.longitude,
-      accuracy: position.coords.accuracy,
-    };
-    state.currentCoordinates = coordinates;
-    saveLocationSelection({ mode: 'coordinates', ...coordinates, label: 'Your saved device location' }, null);
-    renderCurrentPage();
-  } catch (_error) {
-    // Permission denial is handled quietly; the profile city remains available as a fallback.
-  }
+  // Never request geolocation just because the chat page opened. Reuse only
+  // coordinates the user already granted elsewhere; the explicit button calls
+  // checkBrowserLocation directly.
+  return state.currentCoordinates;
 }
 
 async function sendChatMessage(event) {
@@ -1665,15 +1840,15 @@ async function sendChatMessage(event) {
   const shareHealth = $('#share-health').checked;
   state.chat.push({ role: 'user', text: question });
   const messages = $('#chat-messages');
-  messages.innerHTML = state.chat.map(renderChatBubble).join('') + `<div class="chat-bubble assistant" id="chat-pending"><span class="bubble-label">UTILITYFORGE AI</span><span class="loading"><span class="spinner"></span>Checking sources and preparing an answer…</span></div>`;
+  messages.innerHTML = state.chat.map(renderChatBubble).join('') + `<div class="chat-bubble assistant" id="chat-pending"><span class="bubble-label">UtilityForge AI</span><span class="loading"><span class="spinner"></span>Checking sources and preparing an answer…</span></div>`;
   $('#chat-question').value = '';
   $('#share-health').checked = false;
   scrollChatToBottom();
   const button = $('button[type="submit"]', event.currentTarget);
   setBusy(button, true, 'Sending');
   try {
-    const coordinates = state.currentCoordinates;
-    const result = await api('/api/chat', { method: 'POST', body: JSON.stringify({
+    const coordinates = await ensureChatLocation();
+    const result = await api('/api/chat', { method: 'POST', timeout: AI_REQUEST_TIMEOUT_MS, body: JSON.stringify({
       question, profile_id: profileId, city, state: region, share_health_details: shareHealth,
       latitude: coordinates?.latitude ?? null,
       longitude: coordinates?.longitude ?? null,
@@ -1699,10 +1874,6 @@ async function sendChatMessage(event) {
     note.innerHTML = `<span class="bubble-label">DATA CONTEXT</span>${providerNote}<p class="small">${escapeHtml(sourceNote)}</p><p class="small">${escapeHtml(healthNote)}</p>`;
     messages.appendChild(note);
     scrollChatToBottom();
-    state.snapshot = result.snapshot;
-    const snapshotCity = result.snapshot?.location?.name || city;
-    const snapshotRegion = result.snapshot?.location?.state || region;
-    state.snapshotLocation = `${String(snapshotCity).toLowerCase()}|${String(snapshotRegion).toLowerCase()}`;
   } catch (error) {
     const pending = $('#chat-pending'); if (pending) pending.remove();
     state.chat.push({ role: 'assistant', text: `I couldn't complete that request. ${error.message}\n\nYour question is still available in the conversation. Please try again later.` });
@@ -1716,10 +1887,18 @@ async function sendChatMessage(event) {
 
 const profileDialog = $('#profile-dialog');
 function openProfileDialog(profile = null) {
-  $('#profile-dialog-title').textContent = isSelfProfile(profile) ? 'Edit your profile' : (profile ? 'Edit family member' : 'Add family member');
+  const editingSelf = isSelfProfile(profile);
+  $('#profile-dialog-title').textContent = editingSelf ? 'Edit your profile' : (profile ? 'Edit family member' : 'Add family member');
   $('#profile-id').value = profile?.id || '';
   $('#profile-name').value = profile?.member_name || '';
-  $('#profile-relationship').value = profile?.relationship || 'Family member';
+  const relationship = $('#profile-relationship');
+  const youOption = relationship.querySelector('option[value="You"]');
+  if (youOption) {
+    youOption.hidden = !editingSelf;
+    youOption.disabled = !editingSelf;
+  }
+  const relationshipValue = editingSelf ? 'You' : (profile?.relationship || 'Family member');
+  relationship.value = !editingSelf && String(relationshipValue).trim().toLowerCase() === 'you' ? 'Family member' : relationshipValue;
   $('#profile-gender').value = profile?.gender || 'Prefer not to say';
   $('#profile-age').value = profile?.age || 10;
   $('#profile-city').value = profile?.city || activeProfile()?.city || '';
@@ -1732,9 +1911,9 @@ function closeProfileDialog() { profileDialog.close(); }
 $('#close-profile-dialog').addEventListener('click', closeProfileDialog);
 $('#cancel-profile').addEventListener('click', closeProfileDialog);
 profileDialog.addEventListener('click', event => {
-  const rect = profileDialog.getBoundingClientRect();
-  const within = event.clientX >= rect.left && event.clientX <= rect.right && event.clientY >= rect.top && event.clientY <= rect.bottom;
-  if (!within) closeProfileDialog();
+  // Native dialog backdrop clicks target the dialog element itself. Avoid
+  // treating keyboard-generated clicks (clientX/Y = 0) as backdrop clicks.
+  if (event.target === profileDialog) closeProfileDialog();
 });
 $('#profile-form').addEventListener('submit', async event => {
   event.preventDefault();

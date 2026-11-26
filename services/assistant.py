@@ -32,10 +32,10 @@ def assistant_status() -> dict[str, Any]:
 
 
 def is_self_profile(profile: dict[str, Any] | None) -> bool:
-    """Return True when the profile belongs to the signed-in account owner."""
+    """Return True when the profile is the signed-in account owner's primary profile."""
     if not profile:
         return False
-    return bool(profile.get("is_primary")) or str(profile.get("relationship", "")).strip().casefold() == "you"
+    return bool(profile.get("is_primary"))
 
 
 def _humanize_label(value: str) -> str:
@@ -485,7 +485,7 @@ def _generate_ollama_answer(full_prompt: str, share_health_details: bool, self_p
     cloud_request = parsed.scheme == "https" and parsed.netloc.casefold() in {"ollama.com", "www.ollama.com"}
 
     if cloud_request and not api_key:
-        raise RuntimeError("Ollama Cloud was selected, but OLLAMA_API_KEY is empty. For a local Ollama server, use http://127.0.0.1:11434 and leave the key blank.")
+        raise RuntimeError("A cloud AI service was selected, but its API key is empty. Check the local AI provider settings.")
 
     headers = {"Content-Type": "application/json"}
     if api_key:
@@ -503,21 +503,21 @@ def _generate_ollama_answer(full_prompt: str, share_health_details: bool, self_p
         timeout=(8, timeout_seconds),
     )
     if response.status_code == 404:
-        raise RuntimeError(f"Ollama could not find model '{model_name}'. Check the model name with 'ollama list' or download it with 'ollama pull {model_name}'.")
+        raise RuntimeError("The configured AI model could not be found. Check the model name in the local settings.")
     if response.status_code in {401, 403}:
-        raise RuntimeError("Ollama rejected the API key. Check OLLAMA_API_KEY. Local Ollama at 127.0.0.1:11434 does not require an API key.")
+        raise RuntimeError("The configured AI service rejected the request. Check the AI provider credentials in the local settings.")
     response.raise_for_status()
     payload = response.json()
     answer = _normalize_model_output((payload.get("message") or {}).get("content") or "")
     if not answer:
-        raise RuntimeError("Ollama returned an empty response. Check that the selected model supports chat requests.")
+        raise RuntimeError("The configured AI model returned an empty response. Check that the selected model supports chat requests.")
 
     mode = "cloud" if cloud_request else "local"
     details_owner = "Your details" if self_profile else "The selected family member's details"
     privacy_notice = (
-        f"{details_owner} were shared with Ollama Cloud for this answer."
+        f"{details_owner} were shared with the configured cloud AI model for this answer."
         if share_health_details and mode == "cloud"
-        else f"{details_owner} were sent only to the local Ollama service on this computer."
+        else f"{details_owner} were sent only to the local AI model service on this computer."
         if share_health_details
         else "No health notes were shared for this answer."
     )
@@ -533,11 +533,11 @@ def _generate_ollama_answer(full_prompt: str, share_health_details: bool, self_p
 def _generate_gemini_answer(full_prompt: str, model_name: str) -> dict[str, str]:
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key:
-        raise RuntimeError("The selected cloud AI provider is missing its API key. Check GEMINI_API_KEY in .env.")
+        raise RuntimeError("The selected cloud AI provider is missing its API key. Check the local AI provider settings.")
     try:
         from google import genai
     except ImportError as error:
-        raise RuntimeError("The google-genai package is not installed. Install the project requirements.") from error
+        raise RuntimeError("The cloud AI provider package is not installed. Install the project requirements.") from error
 
     client = None
     try:
@@ -566,23 +566,22 @@ def _generate_gemini_answer(full_prompt: str, model_name: str) -> dict[str, str]
                 close()
 
 
-def _friendly_provider_error(provider: str, error: Exception, model_name: str) -> str:
+def _friendly_provider_error(provider: str, error: Exception) -> str:
+    """Return a provider-neutral, user-facing explanation of an AI failure."""
     message = str(error).casefold()
     if isinstance(error, requests.ConnectionError):
-        return "Ollama is selected but UtilityForge cannot reach its server. Open the Ollama app, confirm the model server is running, and check OLLAMA_BASE_URL."
+        return "The configured AI service cannot be reached. Check that the local AI service is running and that its address is correct."
     if isinstance(error, requests.Timeout):
-        return "The selected Ollama model did not respond before the timeout. Try again, increase OLLAMA_TIMEOUT_SECONDS, or use a smaller model."
+        return "The configured AI model did not respond before the timeout. Try again or check the AI service settings."
     if "could not find model" in message or "404" in message:
-        return str(error)
+        return "The configured AI model was not found. Check the model name in the local settings."
     if "401" in message or "403" in message or "api key" in message:
-        return str(error)
+        return "The configured AI service rejected the request. Check the AI provider credentials in the local settings."
     if provider == "gemini":
         if "429" in message or "resource_exhausted" in message or "quota" in message:
-            return "The cloud AI model is rate-limited or its quota has been reached. Check your AI provider's usage page and retry later."
-        if "404" in message or "not found" in message:
-            return f"The configured AI model ({model_name}) was not found. Check the model setting in .env."
-        return "The AI model could not complete the request. Check its API key, model setting and network connection."
-    return "Ollama could not complete the request. Check the Ollama server, selected model and connection settings."
+            return "The AI model is rate-limited or its quota has been reached. Check the AI provider usage page and retry later."
+        return "The AI model could not complete the request. Check its credentials, model setting and network connection."
+    return "The AI service could not complete the request. Check the AI service settings and connection."
 
 
 def generate_air_quality_answer(
@@ -598,18 +597,15 @@ def generate_air_quality_answer(
 
     provider = os.getenv("LLM_PROVIDER", "ollama").strip().casefold()
     prompt = _build_prompt(question, profile, location_snapshot, share_health_details)
-    model_name = ""
 
     try:
         if provider == "ollama":
-            model_name = os.getenv("OLLAMA_MODEL", "gpt-oss:20b").strip()
             return _generate_ollama_answer(prompt, share_health_details, is_self_profile(profile))
         if provider == "gemini":
-            model_name = os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip()
-            return _generate_gemini_answer(prompt, model_name)
-        raise RuntimeError("Unknown LLM_PROVIDER. Set it to 'ollama' or 'gemini'.")
+            return _generate_gemini_answer(prompt, os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip())
+        raise RuntimeError("Unknown AI provider setting. Check the local AI provider configuration.")
     except Exception as error:
-        reason = _friendly_provider_error(provider, error, model_name)
+        reason = _friendly_provider_error(provider, error)
         fallback = _local_fallback_answer(question, profile, location_snapshot, share_health_details, reason)
         fallback["provider_error_type"] = type(error).__name__
         fallback["selected_provider"] = provider or "unknown"
