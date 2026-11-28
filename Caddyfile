@@ -1,0 +1,12 @@
+{
+  email {$CADDY_EMAIL}
+}
+
+{$PUBLIC_HOST} {
+  encode zstd gzip
+
+  # Caddy has no default response-header timeout here, so long AI answers
+  # (up to AI_API_TIMEOUT_SECONDS) are not cut off. If you swap Caddy for
+  # Nginx, set proxy_read_timeout 360s on this location.
+  reverse_proxy app:8000
+}

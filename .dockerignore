@@ -1,0 +1,33 @@
+# Secrets and local state must never enter the image
+.env
+.env.*
+data
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.db.backup
+
+# Local Python artefacts
+.venv
+venv
+__pycache__
+*.py[cod]
+.pytest_cache
+.coverage
+*.log
+
+# Repo/test/tooling files not needed at runtime
+.git
+.gitignore
+tests
+*.md
+Dockerfile
+.dockerignore
+compose.yaml
+Caddyfile
+deploy.env.example
+.DS_Store
+.vscode
+.idea

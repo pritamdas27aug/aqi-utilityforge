@@ -522,6 +522,15 @@ def test_mutating_requests_require_csrf_and_allowed_host(tmp_path, monkeypatch):
         assert wrong_host.status_code == 400
 
 
+def test_health_check_is_reachable_from_the_container_address(monkeypatch):
+    monkeypatch.setenv("ALLOWED_HOSTS", "air.example.com")
+
+    with TestClient(backend.app) as client:
+        response = client.get("/api/health", headers={"Host": "127.0.0.1:8000"})
+        assert response.status_code == 200
+        assert response.json()["status"] == "ok"
+
+
 def test_recovery_token_expiry_and_answer_lockout(tmp_path, monkeypatch):
     monkeypatch.setattr(database, "DATABASE_FILE", tmp_path / "recovery-limits-test.db")
     monkeypatch.setenv("APP_ENCRYPTION_KEY", Fernet.generate_key().decode("utf-8"))

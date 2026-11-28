@@ -307,6 +307,98 @@ This is a local prototype, not a medical device and not a production enterprise 
 
 ---
 
+## Public deployment with Docker
+
+The app container only speaks HTTP on an internal port. A Caddy container terminates public HTTPS, obtains a certificate automatically, and forwards requests to the app.
+
+```text
+Internet → Caddy (80/443, HTTPS) → app:8000 → /app/data on a named volume
+```
+
+### 1. Files included
+
+| File | Purpose |
+|---|---|
+| `Dockerfile` | Python 3.12 image, non-root user, one Uvicorn worker, container health check |
+| `.dockerignore` | Keeps `.env`, local data, virtualenvs and tests out of the image |
+| `compose.yaml` | App + Caddy services, persistent volumes, HTTPS-only port mapping |
+| `Caddyfile` | Automatic HTTPS using `PUBLIC_HOST` and `CADDY_EMAIL` from the environment |
+| `deploy.env.example` | Safe server-side `.env` template with no real secrets |
+
+### 2. Prepare the server
+
+Install Docker Engine and the Compose plugin, point a DNS A/AAAA record at the server, and open ports `80` and `443`. Then:
+
+```bash
+git clone https://github.com/pritamdas27aug/utilityforge-fullstack.git
+cd utilityforge-fullstack
+cp deploy.env.example .env
+nano .env
+chmod 600 .env
+```
+
+Fill in:
+
+- `PUBLIC_HOST` — the exact hostname without scheme or port, for example `air.example.com`.
+- `PUBLIC_ORIGIN` — the same hostname with `https://`, for example `https://air.example.com`. These must match what users type. If you serve both apex and `www`, use `example.com,www.example.com` for `PUBLIC_HOST` and `https://example.com,https://www.example.com` for `PUBLIC_ORIGIN`.
+- `CADDY_EMAIL` — a real address for certificate notices.
+- `APP_ENCRYPTION_KEY` — generate it once and back it up permanently:
+
+  ```bash
+  python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+  ```
+
+  Losing this key makes existing encrypted family health notes unreadable.
+
+- `LLM_PROVIDER` and one provider's key, for example `LLM_PROVIDER=groq` with `GROQ_API_KEY` and `GROQ_MODEL`. Supported hosted providers: `groq`, `grok`, `nvidia`, `gemini`, `huggingface`, `openai_compatible`. See the environment table above for the exact variable names. Do not leave `LLM_PROVIDER=ollama` in the container unless you also deploy a separate Ollama service with the model downloaded.
+- `AI_API_TIMEOUT_SECONDS` — leave at `300` for slow model answers.
+
+`compose.yaml` sets `ALLOWED_HOSTS` and `ALLOWED_ORIGINS` from those two values and forces `COOKIE_SECURE=true`, so the app only accepts requests for your HTTPS domain. `COOKIE_SECURE=true` means plain HTTP sign-in will not work; that is intentional.
+
+### 3. Start and verify
+
+```bash
+docker compose config          # checks .env values and mounts
+docker compose up -d --build
+docker compose ps
+docker compose logs -f app     # Ctrl+C to stop following logs
+```
+
+Check from another machine:
+
+```bash
+curl https://air.example.com/api/health
+```
+
+Expected:
+
+```json
+{"status":"ok","application":"UtilityForge","version":"2.2.0"}
+```
+
+Then open `https://air.example.com` in a browser and smoke-test: create an account, check the air quality, ask the AI Assistant, use the Destination Checker shortcut, toggle dark mode, try a password reset, and allow browser notifications.
+
+### 4. Backups
+
+Accounts, sessions, profiles and notifications live in the `app-data` volume at `/app/data/utilityforge.db` (SQLite with WAL files). Back up the whole directory together with `.env`:
+
+```bash
+docker compose cp app:/app/data ./backup-data
+tar czf utilityforge-backup.tar.gz backup-data .env
+```
+
+Store the archive off-server and test a restore before relying on it. Keep one app worker: sign-in, chat and recovery throttles are in-memory, so scaling out would weaken them. If you later need multiple replicas, move those counters to a shared store such as Redis.
+
+### 5. Deployment notes
+
+- The app's `/api/health` route skips the public `Host` check so Docker's internal health check works; it returns no application data.
+- Caddy has no restrictive response-header timeout here, so long AI answers are not cut off. If you replace Caddy with Nginx, add `proxy_read_timeout 360s;` to the location block.
+- Browser geolocation requires HTTPS, which Caddy provides.
+- Never publish port `8000`; only Caddy's `80` and `443` are mapped to the host.
+- After changing `.env`, run `docker compose up -d` to recreate the containers with the new values.
+
+---
+
 ## Testing
 
 Install development dependencies and run the suite:
@@ -333,7 +425,12 @@ utilityforge_fullstack/
 ├── setup_env.py
 ├── requirements.txt
 ├── requirements-dev.txt
+├── Dockerfile
+├── .dockerignore
+├── compose.yaml
+├── Caddyfile
 ├── .env.example
+├── deploy.env.example
 ├── README.md
 ├── UI_REDESIGN_NOTES.md
 ├── LOCATION_AND_AQI_TESTING.md

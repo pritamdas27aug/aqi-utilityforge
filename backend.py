@@ -339,7 +339,9 @@ def _session_payload(user: dict[str, Any]) -> dict[str, Any]:
 async def protect_requests(request: Request, call_next):
     """Validate browser boundaries, CSRF, and baseline response security headers."""
     host = request.headers.get("host", "").strip().casefold()
-    if host not in _allowed_hosts():
+    # Container health checks call 127.0.0.1 from inside the app, while the
+    # allow-list contains the public hostname. This route exposes no data.
+    if request.url.path != "/api/health" and host not in _allowed_hosts():
         return JSONResponse(
             status_code=400,
             content={"detail": "This host is not allowed. Open UtilityForge at http://127.0.0.1:8000."},
