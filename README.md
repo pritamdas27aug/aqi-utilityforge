@@ -152,7 +152,7 @@ Then open <http://127.0.0.1:8000>.
 | `GROQ_MODEL` | Groq chat model, e.g. `llama-3.3-70b-versatile`. |
 | `GROQ_BASE_URL` | Groq endpoint, default `https://api.groq.com/openai/v1`. |
 | `NVIDIA_API_KEY` | Required when `LLM_PROVIDER=nvidia`. |
-| `NVIDIA_MODEL` | NVIDIA chat model, e.g. `google/gemma-3-12b-it`. |
+| `NVIDIA_MODEL` | NVIDIA chat model, e.g. `nvidia/nemotron-3.5-bolt-e4b`. |
 | `NVIDIA_BASE_URL` | NVIDIA endpoint, default `https://integrate.api.nvidia.com/v1`. |
 | `OPENAI_COMPATIBLE_BASE_URL` | Base URL for any OpenAI-compatible chat service. |
 | `OPENAI_COMPATIBLE_API_KEY` | API key for `LLM_PROVIDER=openai_compatible`. |
@@ -221,7 +221,7 @@ For NVIDIA AI Endpoints / NIM:
 ```text
 LLM_PROVIDER=nvidia
 NVIDIA_API_KEY=...
-NVIDIA_MODEL=google/gemma-3-12b-it
+NVIDIA_MODEL=nvidia/nemotron-3.5-bolt-e4b
 ```
 
 For any other OpenAI-compatible chat service, including OpenAI, Together, OpenRouter, or a self-hosted gateway:

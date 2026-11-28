@@ -608,15 +608,19 @@ def _cloud_http_error(response: Any) -> str:
         if isinstance(payload, dict):
             error = payload.get("error")
             if isinstance(error, dict):
-                raw = str(error.get("message") or "")
+                raw = str(error.get("message") or error.get("detail") or "")
             elif error:
                 raw = str(error)
+            else:
+                raw = str(payload.get("detail") or payload.get("message") or "")
     except Exception:
         raw = ""
     normalized = raw.casefold()
 
     if status == 402 or "credits" in normalized or "pre-paid" in normalized or "subscribe" in normalized:
         return "The selected AI provider requires credits or an active subscription. Check the provider account, or switch to a local model."
+    if "not found for account" in normalized or ("function" in normalized and "not found" in normalized):
+        return "The configured AI model is not available for this account. Choose a different model in the local settings."
     if "model_not_found" in normalized or "does not exist" in normalized or (status == 404 and "not found" in normalized):
         return "The configured AI model name was not found. Check the model ID in the local settings."
     if "model_not_supported" in normalized or "not supported" in normalized or "not a chat model" in normalized:

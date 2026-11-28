@@ -162,7 +162,7 @@ def test_huggingface_provider_uses_router_defaults(monkeypatch):
             "NVIDIA_API_KEY",
             "nv-test-key",
             "NVIDIA_MODEL",
-            "google/gemma-3-12b-it",
+            "nvidia/nemotron-3.5-bolt-e4b",
             "https://integrate.api.nvidia.com/v1/chat/completions",
         ),
     ],
@@ -210,7 +210,7 @@ def test_nvidia_base_url_variants_call_the_v1_chat_endpoint(monkeypatch, configu
     monkeypatch.setenv("LLM_PROVIDER", "nvidia")
     monkeypatch.setenv("NVIDIA_BASE_URL", configured_base_url)
     monkeypatch.setenv("NVIDIA_API_KEY", "nv-test-key")
-    monkeypatch.setenv("NVIDIA_MODEL", "google/gemma-3-12b-it")
+    monkeypatch.setenv("NVIDIA_MODEL", "nvidia/nemotron-3.5-bolt-e4b")
     captured = {}
 
     def fake_post(url, headers, json, timeout):
@@ -232,6 +232,17 @@ def test_http_404_without_provider_detail_mentions_the_api_prefix():
 
     assert "404" in message
     assert "/v1" in message
+
+
+def test_http_404_detail_explains_missing_account_access():
+    response = FakeResponse(
+        {"status": 404, "title": "Not Found", "detail": "Function 'abc': Not found for account 'xyz'"},
+        status_code=404,
+    )
+
+    message = assistant._cloud_http_error(response)
+
+    assert "not available for this account" in message
 
 
 def test_missing_cloud_key_falls_back_without_leaking_credentials(monkeypatch):
