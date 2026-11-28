@@ -66,10 +66,24 @@ APP_VERSION = "2.2.0"
 load_dotenv(BASE_DIR / ".env")
 initialize_database()
 
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
 logger = logging.getLogger(__name__)
 
 app = FastAPI(title="UtilityForge API", version=APP_VERSION, docs_url="/api/docs")
 app.mount("/static", StaticFiles(directory=WEB_DIR / "static"), name="static")
+
+
+@app.exception_handler(Exception)
+async def unhandled_request_error(request: Request, error: Exception) -> JSONResponse:
+    """Log unexpected failures with request context, without echoing internals to the browser."""
+    logger.exception("Unhandled request error: %s %s", request.method, request.url.path)
+    return JSONResponse(
+        status_code=500,
+        content={"detail": "The server could not complete this request. Check the server log and try again."},
+    )
 
 SESSION_COOKIE = "utilityforge_session"
 CSRF_COOKIE = "utilityforge_csrf"

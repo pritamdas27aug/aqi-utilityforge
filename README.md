@@ -50,9 +50,10 @@ It runs on your own computer. Accounts, family profiles, indoor readings, and no
 - Worldwide city search through Open-Meteo geocoding.
 - One-time browser location permission from the Dashboard, Air Quality Monitor, and AI Assistant.
 - Current model estimate plus an **Upcoming air-quality outlook** using the US AQI scale.
-- Automatic air-quality refresh every 5 minutes with a live countdown in the topbar.
+- Automatic air-quality refresh every hour, matching the CAMS model update cadence, with a live countdown in the topbar.
 - Optional hourly browser notifications with AI-generated guidance.
 - Clear severity styling for good, elevated, and unhealthy model estimates.
+- Light and dark themes with a saved browser preference and high-contrast colours.
 - `UtilityForge AI` question answering from the provider you configure, with a clearly labelled local fallback when the model is unavailable.
 - Daily routine and lower-emission travel suggestions.
 - Manual indoor and car readings, with local history.
@@ -134,7 +135,7 @@ Then open <http://127.0.0.1:8000>.
 | Variable | Purpose |
 | --- | --- |
 | `APP_ENCRYPTION_KEY` | Encrypts family profile details. Never regenerate it for an existing encrypted database. |
-| `LLM_PROVIDER` | `ollama` (default, local), `gemini`, `huggingface`, or `openai_compatible`. |
+| `LLM_PROVIDER` | `ollama` (default, local), `gemini`, `huggingface`, `grok`, `groq`, `nvidia`, or `openai_compatible`. |
 | `OLLAMA_MODEL` | Local model name, default `gpt-oss:20b`. |
 | `OLLAMA_API_KEY` | Only needed for Ollama Cloud; a local Ollama server needs no key. |
 | `OLLAMA_TIMEOUT_SECONDS` | Backend wait time for local model answers, default `300`. |
@@ -143,7 +144,16 @@ Then open <http://127.0.0.1:8000>.
 | `AI_API_TIMEOUT_SECONDS` | Shared cloud chat timeout, default `300` (clamped to 30–900). |
 | `HF_BASE_URL` | Hugging Face chat endpoint, default `https://router.huggingface.co/v1`. |
 | `HF_TOKEN` | Hugging Face token, required when `LLM_PROVIDER=huggingface`. |
-| `HF_MODEL` | Hugging Face model ID, e.g. `meta-llama/Llama-3.1-8B-Instruct`. |
+| `HF_MODEL` | Full chat model ID with namespace, e.g. `openai/gpt-oss-20b`. |
+| `XAI_API_KEY` | Required when `LLM_PROVIDER=grok`. |
+| `XAI_MODEL` | Grok chat model, e.g. `grok-3-mini`. |
+| `XAI_BASE_URL` | Grok endpoint, default `https://api.x.ai/v1`. |
+| `GROQ_API_KEY` | Required when `LLM_PROVIDER=groq`. |
+| `GROQ_MODEL` | Groq chat model, e.g. `llama-3.3-70b-versatile`. |
+| `GROQ_BASE_URL` | Groq endpoint, default `https://api.groq.com/openai/v1`. |
+| `NVIDIA_API_KEY` | Required when `LLM_PROVIDER=nvidia`. |
+| `NVIDIA_MODEL` | NVIDIA chat model, e.g. `google/gemma-3-12b-it`. |
+| `NVIDIA_BASE_URL` | NVIDIA endpoint, default `https://integrate.api.nvidia.com/v1`. |
 | `OPENAI_COMPATIBLE_BASE_URL` | Base URL for any OpenAI-compatible chat service. |
 | `OPENAI_COMPATIBLE_API_KEY` | API key for `LLM_PROVIDER=openai_compatible`. |
 | `OPENAI_COMPATIBLE_MODEL` | Model name for `LLM_PROVIDER=openai_compatible`. |
@@ -185,10 +195,36 @@ For Hugging Face Inference Providers/Router:
 ```text
 LLM_PROVIDER=huggingface
 HF_TOKEN=hf_...
-HF_MODEL=meta-llama/Llama-3.1-8B-Instruct
+HF_MODEL=openai/gpt-oss-20b
 ```
 
-For any other OpenAI-compatible chat service, including OpenAI, Groq, Together, OpenRouter, or a self-hosted gateway:
+Use the full namespaced chat model ID. Inference Providers require prepaid credits or an active PRO subscription; if the account has none, the app shows a labelled local fallback instead of a model answer.
+
+For Grok (xAI):
+
+```text
+LLM_PROVIDER=grok
+XAI_API_KEY=...
+XAI_MODEL=grok-3-mini
+```
+
+For Groq:
+
+```text
+LLM_PROVIDER=groq
+GROQ_API_KEY=...
+GROQ_MODEL=llama-3.3-70b-versatile
+```
+
+For NVIDIA AI Endpoints / NIM:
+
+```text
+LLM_PROVIDER=nvidia
+NVIDIA_API_KEY=...
+NVIDIA_MODEL=google/gemma-3-12b-it
+```
+
+For any other OpenAI-compatible chat service, including OpenAI, Together, OpenRouter, or a self-hosted gateway:
 
 ```text
 LLM_PROVIDER=openai_compatible
@@ -212,7 +248,7 @@ Hourly browser notifications use the same configured provider to summarise the a
 - City selections follow the same restore-and-refresh behaviour.
 - Use **Settings → Clear saved location** to remove browser-stored location data. This does not remove the household city saved on the profile.
 - Use the same origin consistently: `http://127.0.0.1:8000` and `http://localhost:8000` have separate browser storage.
-- Refreshing the public model estimate every 5 minutes is not continuous GPS tracking.
+- Refreshing the public model estimate every hour is not continuous GPS tracking.
 
 ---
 
@@ -341,6 +377,12 @@ utilityforge_fullstack/
 The database initializer adds missing tables and columns without replacing existing user or family-profile records. `indoor_readings`, `notifications`, and `password_reset_tokens` are created automatically.
 
 ---
+
+## Local logs
+
+The app writes `INFO` logs to the terminal running `python run_app.py`. Successful air-quality fetches log the resolved location, model domain, current timestamp, US AQI, and forecast point count. Successful assistant answers log the provider, model, execution mode, answer length, and whether health details were shared. Provider failures log a short fallback reason.
+
+Prompts, health notes, coordinates, API keys, and full model responses are not logged.
 
 ## Troubleshooting
 

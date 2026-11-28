@@ -16,6 +16,40 @@ def test_browser_location_and_last_reading_are_persisted_per_account():
     assert "Saved estimate · updating" in app_js
 
 
+def test_dark_theme_is_available_across_auth_and_app_pages():
+    html = (PROJECT / "web" / "index.html").read_text(encoding="utf-8")
+    css = (PROJECT / "web" / "static" / "styles.css").read_text(encoding="utf-8")
+    app_js = (PROJECT / "web" / "static" / "app.js").read_text(encoding="utf-8")
+    assert html.count("data-theme-toggle") >= 2
+    assert "THEME_STORAGE_KEY = 'utilityforge:theme:v1'" in app_js
+    assert "prefers-color-scheme: dark" in app_js
+    assert "applyTheme(storedTheme());" in app_js
+    assert "<strong>Appearance</strong>" in app_js
+    assert '[data-theme="dark"] {' in css
+    assert "--bg: #0a101c;" in css
+    assert '[data-theme="dark"] .auth-hero' in css
+    assert '[data-theme="dark"] .chat-bubble' in css
+    assert '[data-theme="dark"] .aqi-condition-banner.good' in css
+
+
+def test_auto_refresh_updates_results_while_editing_a_location_field():
+    app_js = (PROJECT / "web" / "static" / "app.js").read_text(encoding="utf-8")
+    assert "if (editing && state.activePage === 'air-quality')" in app_js
+    assert "if (target && state.snapshot) target.innerHTML = sourceSnapshot(state.snapshot);" in app_js
+    assert "state.autoRefreshTimer = window.setInterval(runAutoRefresh, AUTO_REFRESH_MS);" in app_js
+
+
+def test_assistant_uses_destination_check_location():
+    app_js = (PROJECT / "web" / "static" / "app.js").read_text(encoding="utf-8")
+    assert "function activeChatDestination()" in app_js
+    assert "state.chatLocationOverride = 'destination';" in app_js
+    assert "const destination = activeChatDestination();" in app_js
+    assert "const city = destination?.city || guidanceProfile?.city || '';" in app_js
+    assert "const coordinates = destination ? null : await ensureChatLocation();" in app_js
+    assert "data-ask-destination" in app_js
+    assert "Using the destination check for ${label} by default." in app_js
+
+
 def test_family_modal_has_gender_control_and_sends_value():
     html = (PROJECT / "web" / "index.html").read_text(encoding="utf-8")
     app_js = (PROJECT / "web" / "static" / "app.js").read_text(encoding="utf-8")
@@ -148,11 +182,13 @@ def test_failed_login_keeps_password_reset_option():
     assert "$('#login-form').classList" not in login_handler
 
 
-def test_five_minute_refresh_has_live_countdown():
+def test_hourly_refresh_has_live_countdown():
     app_js = (PROJECT / "web" / "static" / "app.js").read_text(encoding="utf-8")
     html = (PROJECT / "web" / "index.html").read_text(encoding="utf-8")
-    assert "const AUTO_REFRESH_MS = 5 * 60 * 1000;" in app_js
+    assert "const AUTO_REFRESH_MS = 60 * 60 * 1000;" in app_js
     assert "function formatCountdown(milliseconds)" in app_js
+    assert "? `${hours}:${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`" in app_js
+    assert "Air quality refreshes automatically every hour" in app_js
     assert "function refreshCountdownText()" in app_js
     assert "function ensureAutoRefresh()" in app_js
     assert "async function runAutoRefresh()" in app_js

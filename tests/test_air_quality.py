@@ -1,3 +1,4 @@
+import logging
 import os
 from unittest.mock import Mock
 
@@ -75,7 +76,7 @@ def test_geocoder_matches_city_and_state(monkeypatch):
     assert location["coordinate_method"] == "Open-Meteo global geocoding"
 
 
-def test_cams_request_uses_global_domain_and_returns_hourly_outlook(monkeypatch):
+def test_cams_request_uses_global_domain_and_returns_hourly_outlook(monkeypatch, caplog):
     monkeypatch.setattr(air_quality, "find_location_coordinates", lambda city, state: MODEL_SAMPLE["location"])
     captured = {}
     payload = {
@@ -90,7 +91,9 @@ def test_cams_request_uses_global_domain_and_returns_hourly_outlook(monkeypatch)
         return FakeResponse(payload)
 
     monkeypatch.setattr(air_quality.requests, "get", fake_get)
+    caplog.set_level(logging.INFO, logger=air_quality.logger.name)
     result = air_quality.fetch_cams_model_estimate("Delhi", "Delhi")
+    assert any("Air-quality API data received" in record.message for record in caplog.records)
     assert captured["domains"] == "auto"
     assert "us_aqi" in captured["current"]
     assert result["current"]["us_aqi"] == 142
@@ -187,6 +190,48 @@ def test_geocoder_is_global_and_selects_country_qualified_city(monkeypatch):
     assert location["country_code"] == "FR"
     assert location["latitude"] == pytest.approx(48.8566)
     assert calls[0] == "Paris, France"
+
+
+@pytest.mark.parametrize("city", ["New Delhi", "Delhi"])
+def test_geocoder_matches_long_state_name_for_indian_capital(monkeypatch, city):
+    india_result = {
+        "name": city,
+        "admin1": "National Capital Territory of Delhi",
+        "admin2": "New Delhi",
+        "country": "India",
+        "country_code": "IN",
+        "latitude": 28.6139,
+        "longitude": 77.2090,
+        "timezone": "Asia/Kolkata",
+        "population": 100000,
+    }
+    unrelated_result = {
+        "name": city,
+        "admin1": "Illinois",
+        "admin2": "Jersey",
+        "country": "United States",
+        "country_code": "US",
+        "latitude": 40.1,
+        "longitude": -90.1,
+        "timezone": "America/Chicago",
+        "population": 5000,
+    }
+
+    def fake_query(query):
+        # The public geocoder returns nothing for "city, state" literal queries.
+        if query.casefold() == city.casefold():
+            return [unrelated_result, india_result]
+        return []
+
+    monkeypatch.setattr(air_quality, "_geocode_query", fake_query)
+    location = air_quality.find_location_coordinates(city, "Delhi")
+    assert location["country"] == "India"
+    assert location["latitude"] == pytest.approx(28.6139)
+
+    monkeypatch.setattr(air_quality, "_fetch_model_for_location", lambda location: MODEL_SAMPLE)
+    snapshot = air_quality.fetch_location_snapshot(city, "Delhi")
+    assert snapshot["model_status"] == "available"
+    assert snapshot["model"]["current"]["us_aqi"] == 142
 
 
 def test_geocoder_request_has_no_india_only_country_filter(monkeypatch):

@@ -6,6 +6,7 @@ This service does not store coordinates or provide street-level measurements.
 
 from __future__ import annotations
 
+import logging
 import math
 import re
 import threading
@@ -15,6 +16,8 @@ from typing import Any
 
 import requests
 from dotenv import load_dotenv
+
+logger = logging.getLogger(__name__)
 
 OPEN_METEO_GEOCODING_URL = "https://geocoding-api.open-meteo.com/v1/search"
 OPEN_METEO_AIR_URL = "https://air-quality-api.open-meteo.com/v1/air-quality"
@@ -100,6 +103,34 @@ def _clean(value: Any) -> str:
 
 def _normalise(value: Any) -> str:
     return re.sub(r"[^a-z0-9]", "", _clean(value).casefold())
+
+
+def _result_admin_values(result: dict[str, Any]) -> set[str]:
+    """Collect the normalized region/country labels used to disambiguate a city."""
+    values = {
+        _normalise(result.get("admin1")),
+        _normalise(result.get("admin2")),
+        _normalise(result.get("country")),
+        _normalise(result.get("country_code")),
+    }
+    return {value for value in values if value}
+
+
+def _qualifier_matches(wanted_qualifiers: set[str], admin_values: set[str]) -> bool:
+    """Match a user region against full and abbreviated admin labels.
+
+    Some datasets report "National Capital Territory of Delhi" while the user
+    enters "Delhi", so exact equality alone wrongly rejects the correct city.
+    """
+    for wanted in wanted_qualifiers:
+        if wanted in admin_values:
+            return True
+        if len(wanted) < 3:
+            continue
+        for admin in admin_values:
+            if len(admin) >= 3 and (wanted in admin or admin in wanted):
+                return True
+    return False
 
 
 def _number_or_none(value: Any) -> float | None:
@@ -197,16 +228,11 @@ def find_location_coordinates(city: str, state: str = "") -> dict[str, Any]:
 
         def score(result: dict[str, Any]) -> tuple[int, int, int]:
             result_name = _normalise(result.get("name"))
-            admin_values = {
-                _normalise(result.get("admin1")),
-                _normalise(result.get("admin2")),
-                _normalise(result.get("country")),
-                _normalise(result.get("country_code")),
-            }
+            admin_values = _result_admin_values(result)
             exact_name = 4 if result_name in wanted_names else (
                 2 if any(result_name.startswith(item) or item.startswith(result_name) for item in wanted_names if item) else 0
             )
-            qualifier_match = 1 if wanted_qualifiers.intersection(admin_values) else 0
+            qualifier_match = 1 if _qualifier_matches(wanted_qualifiers, admin_values) else 0
             # A matching state, province or country is the strongest disambiguator.
             return qualifier_match, exact_name, int(result.get("population") or 0)
 
@@ -215,7 +241,7 @@ def find_location_coordinates(city: str, state: str = "") -> dict[str, Any]:
         if best_match.get("latitude") is None or best_match.get("longitude") is None:
             continue
         # Avoid selecting an unrelated city when a user supplied a region qualifier.
-        if wanted_qualifiers and score(best_match)[0] == 0:
+        if wanted_qualifiers and not _qualifier_matches(wanted_qualifiers, _result_admin_values(best_match)):
             # Some datasets omit admin1/country details. Continue to next query,
             # but allow an exact city result if there is only one unambiguous match.
             exact_matches = [item for item in results if _normalise(item.get("name")) in wanted_names]
@@ -347,6 +373,16 @@ def _fetch_model_for_location(location: dict[str, Any], forecast_days: int = 2) 
             "pm10": pm10_values[index] if index < len(pm10_values) else None,
         })
 
+    model_domain = "Automatic: CAMS Europe where available, CAMS Global elsewhere"
+    logger.info(
+        "Air-quality API data received: location=%s, country=%s, model_domain=%s, current_time=%s, us_aqi=%s, forecast_points=%s",
+        location.get("name") or "unknown",
+        location.get("country") or "",
+        model_domain,
+        current.get("time"),
+        current.get("us_aqi"),
+        len(forecast),
+    )
     return {
         "status": "available" if current or forecast else "empty",
         "location": location,
@@ -359,7 +395,7 @@ def _fetch_model_for_location(location: dict[str, Any], forecast_days: int = 2) 
         "hourly_units": response_data.get("hourly_units", {}),
         "source": "Open-Meteo Air Quality API; Copernicus Atmosphere Monitoring Service (CAMS) European and Global forecast datasets",
         "source_url": "https://open-meteo.com/en/docs/air-quality-api",
-        "model_domain": "Automatic: CAMS Europe where available, CAMS Global elsewhere",
+        "model_domain": model_domain,
         "model_grid": "Approximately 11 km in CAMS Europe and 45 km in CAMS Global",
         "location_note": location.get("location_note"),
         "note": (
@@ -425,6 +461,12 @@ def fetch_location_snapshot(city: str, state: str = "") -> dict[str, Any]:
     except Exception as error:
         snapshot["model_status"] = "error"
         snapshot["model_error"] = str(error)
+        logger.warning(
+            "Air-quality lookup failed: city=%s, state=%s, error=%s",
+            city_clean,
+            state_clean,
+            error,
+        )
     return snapshot
 
 

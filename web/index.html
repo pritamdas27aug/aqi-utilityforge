@@ -10,7 +10,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@600;700;800&family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@20..48,400,0,0&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/static/styles.css?v=2.2.1">
+  <link rel="stylesheet" href="/static/styles.css?v=2.2.5">
 </head>
 <body>
   <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="true"></div>
@@ -39,6 +39,7 @@
     </div>
 
     <div class="auth-panel-wrap">
+      <button class="icon-button theme-toggle auth-theme-toggle" type="button" data-theme-toggle aria-label="Switch to dark mode" aria-pressed="false" title="Switch to dark mode"><span class="material-symbols-outlined" aria-hidden="true">dark_mode</span></button>
       <div class="auth-panel">
         <div class="auth-panel-heading">
           <span class="eyebrow">WELCOME TO UTILITYFORGE</span>
@@ -150,6 +151,7 @@
           </span>
         </button>
         <div class="topbar-right">
+          <button class="icon-button theme-toggle" type="button" data-theme-toggle aria-label="Switch to dark mode" aria-pressed="false" title="Switch to dark mode"><span class="material-symbols-outlined" aria-hidden="true">dark_mode</span></button>
           <span class="system-status" id="aqi-status" role="status" aria-live="polite" aria-atomic="true" aria-label="Checking air data" data-tone="neutral">
             <span class="status-dot" aria-hidden="true"></span>
             <span id="aqi-status-label">Checking air data</span>
@@ -194,6 +196,6 @@
     </form>
   </dialog>
 
-  <script src="/static/app.js?v=2.2.1" defer></script>
+  <script src="/static/app.js?v=2.2.5" defer></script>
 </body>
 </html>

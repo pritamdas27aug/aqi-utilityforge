@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import time
@@ -14,27 +15,43 @@ from urllib.parse import urlparse
 import requests
 from dotenv import load_dotenv
 
+logger = logging.getLogger(__name__)
+
+# Providers that speak the OpenAI chat-completions protocol. Values are
+# (base URL variable, default base URL, API key variable, model variable).
+OPENAI_COMPATIBLE_PROVIDERS: dict[str, tuple[str, str, str, str]] = {
+    "huggingface": ("HF_BASE_URL", "https://router.huggingface.co/v1", "HF_TOKEN", "HF_MODEL"),
+    "grok": ("XAI_BASE_URL", "https://api.x.ai/v1", "XAI_API_KEY", "XAI_MODEL"),
+    "groq": ("GROQ_BASE_URL", "https://api.groq.com/openai/v1", "GROQ_API_KEY", "GROQ_MODEL"),
+    "nvidia": ("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1", "NVIDIA_API_KEY", "NVIDIA_MODEL"),
+    "openai_compatible": ("OPENAI_COMPATIBLE_BASE_URL", "", "OPENAI_COMPATIBLE_API_KEY", "OPENAI_COMPATIBLE_MODEL"),
+}
+
+CLOUD_PROVIDERS = {"gemini", *OPENAI_COMPATIBLE_PROVIDERS}
+
+
+def _env_value(name: str, default: str = "") -> str:
+    """Read an env setting, treating a blank value as absent."""
+    value = os.getenv(name)
+    return default if value is None or not value.strip() else value.strip()
+
 
 def assistant_status() -> dict[str, Any]:
     """Return provider-neutral AI configuration details for the settings screen."""
     load_dotenv()
-    provider = os.getenv("LLM_PROVIDER", "ollama").strip().casefold() or "ollama"
+    provider = _env_value("LLM_PROVIDER", "ollama").casefold() or "ollama"
     if provider == "gemini":
-        model = os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip()
+        model = _env_value("GEMINI_MODEL", "gemini-3.8-flash")
         configured = bool(os.getenv("GEMINI_API_KEY", "").strip())
-    elif provider in {"huggingface", "openai_compatible"}:
-        if provider == "huggingface":
-            base_url = os.getenv("HF_BASE_URL", "https://router.huggingface.co/v1").strip().rstrip("/")
-            api_key = os.getenv("HF_TOKEN", "").strip()
-            model = os.getenv("HF_MODEL", "").strip()
-        else:
-            base_url = os.getenv("OPENAI_COMPATIBLE_BASE_URL", "").strip().rstrip("/")
-            api_key = os.getenv("OPENAI_COMPATIBLE_API_KEY", "").strip()
-            model = os.getenv("OPENAI_COMPATIBLE_MODEL", "").strip()
+    elif provider in OPENAI_COMPATIBLE_PROVIDERS:
+        url_key, default_url, key_key, model_key = OPENAI_COMPATIBLE_PROVIDERS[provider]
+        base_url = _env_value(url_key, default_url).rstrip("/")
+        api_key = os.getenv(key_key, "").strip()
+        model = _env_value(model_key, "")
         configured = bool(base_url and api_key and model)
     else:
-        model = os.getenv("OLLAMA_MODEL", "gpt-oss:20b").strip()
-        base_url = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").strip().rstrip("/")
+        model = _env_value("OLLAMA_MODEL", "gpt-oss:20b")
+        base_url = _env_value("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
         parsed = urlparse(base_url)
         cloud = parsed.scheme == "https" and parsed.netloc.casefold() in {"ollama.com", "www.ollama.com"}
         configured = bool(os.getenv("OLLAMA_API_KEY", "").strip()) if cloud else True
@@ -496,10 +513,14 @@ def _sharing_notice(share_health_details: bool, self_profile: bool, mode: str) -
 
 
 def _generate_ollama_answer(full_prompt: str, share_health_details: bool, self_profile: bool = False) -> dict[str, str]:
-    base_url = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").strip().rstrip("/")
-    model_name = os.getenv("OLLAMA_MODEL", "gpt-oss:20b").strip()
+    base_url = _env_value("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
+    model_name = _env_value("OLLAMA_MODEL", "gpt-oss:20b")
     api_key = os.getenv("OLLAMA_API_KEY", "").strip()
-    timeout_seconds = max(30, min(int(os.getenv("OLLAMA_TIMEOUT_SECONDS", "300")), 900))
+    timeout_value = _env_value("OLLAMA_TIMEOUT_SECONDS", "300")
+    try:
+        timeout_seconds = max(30, min(int(timeout_value), 900))
+    except ValueError:
+        timeout_seconds = 300
     request_url = _ollama_chat_url(base_url)
     parsed = urlparse(base_url)
     cloud_request = parsed.scheme == "https" and parsed.netloc.casefold() in {"ollama.com", "www.ollama.com"}
@@ -578,6 +599,35 @@ def _generate_gemini_answer(full_prompt: str, model_name: str) -> dict[str, str]
                 close()
 
 
+def _cloud_http_error(response: Any) -> str:
+    """Turn a cloud chat API error into a short, provider-neutral explanation."""
+    status = int(response.status_code)
+    raw = ""
+    try:
+        payload = response.json()
+        if isinstance(payload, dict):
+            error = payload.get("error")
+            if isinstance(error, dict):
+                raw = str(error.get("message") or "")
+            elif error:
+                raw = str(error)
+    except Exception:
+        raw = ""
+    normalized = raw.casefold()
+
+    if status == 402 or "credits" in normalized or "pre-paid" in normalized or "subscribe" in normalized:
+        return "The selected AI provider requires credits or an active subscription. Check the provider account, or switch to a local model."
+    if "model_not_found" in normalized or "does not exist" in normalized or (status == 404 and "not found" in normalized):
+        return "The configured AI model name was not found. Check the model ID in the local settings."
+    if "model_not_supported" in normalized or "not supported" in normalized or "not a chat model" in normalized:
+        return "The configured AI model is not supported by the selected service. Choose a chat model in the local settings."
+    if status in {401, 403} or "api key" in normalized:
+        return "The configured AI service rejected the request. Check the AI provider credentials in the local settings."
+    if status == 429 or "rate" in normalized or "quota" in normalized:
+        return "The AI model is rate-limited or its quota has been reached. Retry later or check the provider usage page."
+    return f"The configured AI service returned HTTP {status}. Check the provider settings and try again."
+
+
 def _generate_openai_compatible_answer(
     full_prompt: str,
     share_health_details: bool,
@@ -585,14 +635,13 @@ def _generate_openai_compatible_answer(
     provider: str = "openai_compatible",
 ) -> dict[str, str]:
     """Call any OpenAI-compatible chat completions endpoint with a server-side key."""
-    if provider == "huggingface":
-        base_url = os.getenv("HF_BASE_URL", "https://router.huggingface.co/v1").strip().rstrip("/")
-        api_key = os.getenv("HF_TOKEN", "").strip()
-        model_name = os.getenv("HF_MODEL", "").strip()
-    else:
-        base_url = os.getenv("OPENAI_COMPATIBLE_BASE_URL", "").strip().rstrip("/")
-        api_key = os.getenv("OPENAI_COMPATIBLE_API_KEY", "").strip()
-        model_name = os.getenv("OPENAI_COMPATIBLE_MODEL", "").strip()
+    config = OPENAI_COMPATIBLE_PROVIDERS.get(provider)
+    if config is None:
+        raise RuntimeError("Unknown AI provider setting. Check the local AI provider configuration.")
+    url_key, default_url, key_key, model_key = config
+    base_url = _env_value(url_key, default_url).rstrip("/")
+    api_key = os.getenv(key_key, "").strip()
+    model_name = _env_value(model_key, "")
 
     parsed = urlparse(base_url)
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
@@ -602,7 +651,7 @@ def _generate_openai_compatible_answer(
     if not model_name:
         raise RuntimeError("The configured AI model name is empty. Check the local AI provider settings.")
 
-    timeout_value = os.getenv("AI_API_TIMEOUT_SECONDS", "300").strip()
+    timeout_value = _env_value("AI_API_TIMEOUT_SECONDS", "300")
     try:
         timeout_seconds = max(30, min(int(timeout_value), 900))
     except ValueError:
@@ -618,12 +667,8 @@ def _generate_openai_compatible_answer(
         },
         timeout=(8, timeout_seconds),
     )
-    if response.status_code == 404:
-        raise RuntimeError("The configured AI model could not be found. Check the model name in the local settings.")
-    if response.status_code in {401, 403}:
-        raise RuntimeError("The configured AI service rejected the request. Check the AI provider credentials in the local settings.")
-    if response.status_code == 429:
-        raise RuntimeError("The AI model is rate-limited or its quota has been reached. Retry later or check the provider usage page.")
+    if response.status_code >= 400:
+        raise RuntimeError(_cloud_http_error(response))
     response.raise_for_status()
     payload = response.json()
     choices = payload.get("choices") or []
@@ -646,6 +691,19 @@ def _generate_openai_compatible_answer(
 def _friendly_provider_error(provider: str, error: Exception) -> str:
     """Return a provider-neutral, user-facing explanation of an AI failure."""
     message = str(error).casefold()
+    configured_details = (
+        "requires credits or an active subscription",
+        "model name was not found",
+        "choose a chat model",
+        "returned http",
+        "service address is empty",
+        "provider credentials in the local settings",
+        "model name is empty",
+        "returned no response choices",
+        "returned an empty response",
+    )
+    if any(detail in message for detail in configured_details):
+        return str(error)
     if isinstance(error, requests.ConnectionError):
         return "The configured AI service cannot be reached. Check that the local AI service is running and that its address is correct."
     if isinstance(error, requests.Timeout):
@@ -654,7 +712,7 @@ def _friendly_provider_error(provider: str, error: Exception) -> str:
         return "The configured AI model was not found. Check the model name in the local settings."
     if "401" in message or "403" in message or "api key" in message:
         return "The configured AI service rejected the request. Check the AI provider credentials in the local settings."
-    if provider in {"gemini", "huggingface", "openai_compatible"}:
+    if provider in CLOUD_PROVIDERS:
         if "429" in message or "resource_exhausted" in message or "quota" in message or "rate-limited" in message:
             return "The AI model is rate-limited or its quota has been reached. Check the AI provider usage page and retry later."
         if provider == "gemini":
@@ -674,25 +732,42 @@ def generate_air_quality_answer(
     if not question.strip():
         raise ValueError("Type a question before sending it to the assistant.")
 
-    provider = os.getenv("LLM_PROVIDER", "ollama").strip().casefold()
+    provider = _env_value("LLM_PROVIDER", "ollama").casefold()
     prompt = _build_prompt(question, profile, location_snapshot, share_health_details)
 
     try:
         if provider == "ollama":
-            return _generate_ollama_answer(prompt, share_health_details, is_self_profile(profile))
-        if provider == "gemini":
-            return _generate_gemini_answer(prompt, os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip())
-        if provider in {"huggingface", "openai_compatible"}:
-            return _generate_openai_compatible_answer(
+            result = _generate_ollama_answer(prompt, share_health_details, is_self_profile(profile))
+        elif provider == "gemini":
+            result = _generate_gemini_answer(prompt, _env_value("GEMINI_MODEL", "gemini-3.8-flash"))
+        elif provider in OPENAI_COMPATIBLE_PROVIDERS:
+            result = _generate_openai_compatible_answer(
                 prompt,
                 share_health_details,
                 is_self_profile(profile),
                 provider=provider,
             )
-        raise RuntimeError("Unknown AI provider setting. Check the local AI provider configuration.")
+        else:
+            raise RuntimeError("Unknown AI provider setting. Check the local AI provider configuration.")
     except Exception as error:
         reason = _friendly_provider_error(provider, error)
         fallback = _local_fallback_answer(question, profile, location_snapshot, share_health_details, reason)
         fallback["provider_error_type"] = type(error).__name__
         fallback["selected_provider"] = provider or "unknown"
+        logger.warning(
+            "AI assistant fallback engaged: selected_provider=%s, error_type=%s, reason=%s",
+            provider,
+            type(error).__name__,
+            reason,
+        )
         return fallback
+
+    logger.info(
+        "AI assistant response ready: provider=%s, model=%s, execution_mode=%s, answer_chars=%d, health_details_shared=%s",
+        result.get("provider"),
+        result.get("model") or "",
+        result.get("execution_mode") or "",
+        len(result.get("answer") or ""),
+        share_health_details,
+    )
+    return result

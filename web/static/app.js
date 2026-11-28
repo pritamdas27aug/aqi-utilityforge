@@ -11,6 +11,9 @@ const state = {
   snapshotIsCached: false,
   snapshotCachedAt: null,
   destinationResult: null,
+  // 'destination' follows a destination check; 'current' is set when the user
+  // explicitly detects their device location. Null uses the normal fallback.
+  chatLocationOverride: null,
   renderGeneration: 0,
   autoRefreshTimer: null,
   countdownTimer: null,
@@ -30,7 +33,9 @@ const state = {
   topbarBusy: false,
   topbarMeta: '',
 };
-const AUTO_REFRESH_MS = 5 * 60 * 1000;
+// The CAMS/Open-Meteo current model slot updates about hourly, so a shorter
+// interval only re-fetches the same timestamp.
+const AUTO_REFRESH_MS = 60 * 60 * 1000;
 const NOTIFICATION_INTERVAL_MS = 60 * 60 * 1000;
 const CACHED_SNAPSHOT_MAX_AGE_MS = 6 * 60 * 60 * 1000;
 const API_TIMEOUT_MS = 45000;
@@ -44,6 +49,33 @@ const toastTimers = new Set();
 
 const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
+
+const THEME_STORAGE_KEY = 'utilityforge:theme:v1';
+function storedTheme() {
+  try { return localStorage.getItem(THEME_STORAGE_KEY); } catch (_error) { return null; }
+}
+function applyTheme(value, persist = false) {
+  const systemDark = window.matchMedia?.('(prefers-color-scheme: dark)').matches === true;
+  const theme = value === 'dark' || value === 'light' ? value : (systemDark ? 'dark' : 'light');
+  document.documentElement.dataset.theme = theme;
+  const themeMeta = $('meta[name="theme-color"]');
+  if (themeMeta) themeMeta.content = theme === 'dark' ? '#0a101c' : '#faf8ff';
+  const next = theme === 'dark' ? 'light' : 'dark';
+  const label = `Switch to ${next} mode`;
+  $$('[data-theme-toggle]').forEach(button => {
+    button.setAttribute('aria-label', label);
+    button.setAttribute('title', label);
+    button.setAttribute('aria-pressed', String(theme === 'dark'));
+    const labelNode = $('[data-theme-toggle-label]', button);
+    if (labelNode) labelNode.textContent = label;
+    const iconNode = $('.material-symbols-outlined', button);
+    if (iconNode) iconNode.textContent = theme === 'dark' ? 'light_mode' : 'dark_mode';
+  });
+  if (persist) {
+    try { localStorage.setItem(THEME_STORAGE_KEY, theme); } catch (_error) {}
+  }
+}
+applyTheme(storedTheme());
 
 function escapeHtml(value) {
   return String(value ?? '').replace(/[&<>"']/g, char => ({
@@ -355,7 +387,12 @@ function providerLabel(value) {
 
 function formatCountdown(milliseconds) {
   const total = Math.max(0, Math.ceil(milliseconds / 1000));
-  return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`;
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const seconds = total % 60;
+  return hours
+    ? `${hours}:${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`
+    : `${minutes}:${String(seconds).padStart(2, '0')}`;
 }
 
 function refreshCountdownText() {
@@ -370,7 +407,7 @@ function updateRefreshCountdown() {
   const text = refreshCountdownText();
   countdown.textContent = text;
   countdown.hidden = !text;
-  countdown.title = `Air quality refreshes automatically every 5 minutes${text ? `. ${text}` : ''}.`;
+  countdown.title = `Air quality refreshes automatically every hour${text ? `. ${text}` : ''}.`;
 }
 
 function noteAutoRefresh() {
@@ -418,7 +455,16 @@ function refreshAirQualityViews() {
     return;
   }
   const active = document.activeElement;
-  if (active && $('#page-view')?.contains(active) && ['INPUT', 'TEXTAREA', 'SELECT'].includes(active.tagName)) {
+  const editing = active && $('#page-view')?.contains(active) && ['INPUT', 'TEXTAREA', 'SELECT'].includes(active.tagName);
+  if (editing && state.activePage === 'air-quality') {
+    // Keep the field the user is typing in, but still show the freshly fetched
+    // snapshot in the results panel instead of leaving the old timestamp visible.
+    const target = $('#aqi-results');
+    if (target && state.snapshot) target.innerHTML = sourceSnapshot(state.snapshot);
+    updateRefreshCountdown();
+    return;
+  }
+  if (editing) {
     updateRefreshCountdown();
     return;
   }
@@ -569,6 +615,7 @@ async function startSignedInSession(user) {
   state.currentCoordinates = null;
   state.locationSelection = null;
   state.destinationResult = null;
+  state.chatLocationOverride = null;
   state.chat = [];
   state.plannerResult = null;
   state.plannerChecks.clear();
@@ -781,6 +828,7 @@ async function signOut() {
   state.currentCoordinates = null;
   state.locationSelection = null;
   state.destinationResult = null;
+  state.chatLocationOverride = null;
   state.chat = [];
   state.activePage = 'overview';
   clearAuthForms();
@@ -846,6 +894,25 @@ $('#active-profile-select')?.addEventListener('change', event => {
   const profile = activeProfile();
   if (profile) toast(`Viewing guidance for ${profile.member_name}.`, 'info');
   renderCurrentPage();
+});
+
+document.addEventListener('click', event => {
+  if (!event.target.closest('[data-theme-toggle]')) return;
+  const current = document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
+  applyTheme(current === 'dark' ? 'light' : 'dark', true);
+});
+
+// The destination result is inserted dynamically, so delegate its assistant
+// shortcut rather than binding it after every check.
+document.addEventListener('click', event => {
+  if (!event.target.closest('[data-ask-destination]') || !state.destinationResult) return;
+  state.chatLocationOverride = 'destination';
+  navigate('chat');
+  const input = $('#chat-question');
+  if (input) {
+    input.value = 'Before travelling there, what should I check about the air quality and what precautions are reasonable?';
+    input.focus();
+  }
 });
 
 function navigate(page, updateHash = true) {
@@ -1138,11 +1205,29 @@ function localDateInputValue(date = new Date()) {
   const day = String(date.getDate()).padStart(2, '0');
   return `${year}-${month}-${day}`;
 }
+function activeChatDestination() {
+  if (!state.destinationResult || state.chatLocationOverride === 'current') return null;
+  return state.destinationResult;
+}
+
+function chatLocationSummaryText(profile) {
+  const destination = activeChatDestination();
+  if (destination) {
+    const label = [destination.city, destination.region].filter(Boolean).join(', ') || 'your destination';
+    return `Using the destination check for ${label} by default. Mention a city in your question to check that city instead.`;
+  }
+  if (state.currentCoordinates) {
+    return 'Using your current location by default. Mention a city in your question to check that city instead.';
+  }
+  const label = state.snapshotLocationLabel || [profile?.city, profile?.state].filter(Boolean).join(', ') || 'your household city';
+  return `Using ${label} by default. Mention a city in your question to check that city instead.`;
+}
+
 function renderDestinationResult(result) {
   if (!result?.snapshot) return '';
   const dateNote = result.travelDate ? ` on ${escapeHtml(result.travelDate)}` : '';
   const modeNote = result.mode ? ` · Travel mode: ${escapeHtml(result.mode)}` : '';
-  return `<div class="notice">${icon('fact_check')}<span>Destination check for <strong>${escapeHtml(result.city)}, ${escapeHtml(result.region)}</strong>${dateNote}${modeNote}. The result describes city-level data retrieved now, not a forecast or route exposure measurement.</span></div><div style="margin-top:15px">${sourceSnapshot(result.snapshot)}</div>`;
+  return `<div class="notice">${icon('fact_check')}<span>Destination check for <strong>${escapeHtml(result.city)}, ${escapeHtml(result.region)}</strong>${dateNote}${modeNote}. The result describes city-level data retrieved now, not a forecast or route exposure measurement.</span></div><div style="margin-top:15px">${sourceSnapshot(result.snapshot)}</div><div style="margin-top:14px"><button class="button button-secondary" type="button" data-ask-destination>${icon('chat_spark')} Ask UtilityForge AI about this destination</button></div>`;
 }
 function destinationPage() {
   const profile = activeProfile();
@@ -1238,12 +1323,7 @@ function chatPage() {
   const selfSelected = isSelfProfile(profile);
   const outdoorPrompt = chatOutdoorPrompt(profile);
   const chatLocationAction = `<button class="button button-secondary" id="use-location-chat">${icon('my_location')} ${state.currentCoordinates ? 'Refresh my location' : 'Use my location'}</button>`;
-  const locationLabel = state.currentCoordinates
-    ? (state.snapshotLocationLabel || 'your current location')
-    : (state.snapshotLocationLabel || [profile?.city, profile?.state].filter(Boolean).join(', ') || 'your household city');
-  const locationSummary = state.currentCoordinates
-    ? 'Using your current location by default. Mention a city in your question to check that city instead.'
-    : `Using ${locationLabel} by default. Mention a city in your question to check that city instead.`;
+  const locationSummary = chatLocationSummaryText(profile);
   return `${pageHeader('UtilityForge AI', 'Ask about the air around you', 'Ask about a place, an outdoor activity, commuting or practical home precautions. The assistant uses the available global model estimate and explains its limits.', chatLocationAction)}<div class="chat-location-summary">${icon('location_on')}<span>${escapeHtml(locationSummary)}</span></div><div class="notice warning" style="margin-bottom:15px">${icon('privacy_tip')}<span>Your question and public air-quality context are sent to an AI model for monitoring and analysis. <span id="chat-privacy-owner">${escapeHtml(chatPrivacyOwner(profile))} age and health notes are included only when you explicitly select the sharing option for this question.</span> If you use current location, coordinates are sent to Open-Meteo for that one-time data check and are not saved to your profile. Do not enter medical record numbers or other highly sensitive details.</span></div><div class="chat-layout"><aside class="chat-sidebar"><button id="new-chat" class="button button-primary">${icon('add')} New question</button><div class="chat-sidebar-title">SUGGESTED QUESTIONS</div><button class="chat-shortcut" data-prompt="What air-quality information should I check before travelling tomorrow morning?">I'm travelling tomorrow. What should I check?</button><button id="chat-outdoor-shortcut" class="chat-shortcut" data-prompt="${escapeHtml(outdoorPrompt)}">${chatOutdoorLabel(profile)}</button><button class="chat-shortcut" data-prompt="How can I reduce common indoor sources of air pollution at home?">How can I improve indoor air?</button><button class="chat-shortcut" data-prompt="Explain today's AQI estimate and what precautions are reasonable today.">Explain today's AQI estimate.</button></aside><section class="chat-main"><div class="chat-heading"><div><strong>UtilityForge AI</strong><small>General air-quality information, not medical diagnosis or treatment</small></div><span class="pill teal">AI-powered</span></div><div id="chat-messages" class="chat-messages" role="log" aria-label="Conversation" tabindex="0">${state.chat.length ? state.chat.map(renderChatBubble).join('') : `<div class="empty-state"><div>${icon('chat_spark')}</div><strong>What would you like to understand?</strong><p>Choose a suggested question or type your own. Select the person whose circumstances should guide the answer.</p></div>`}</div><form id="chat-form" class="chat-composer"><div class="chat-context"><div class="form-field"><label id="chat-profile-label" for="chat-profile">${selfSelected ? 'You' : 'Family member'}</label><select id="chat-profile">${state.profiles.map(item => `<option value="${item.id}" ${item.id === profile.id ? 'selected' : ''}>${escapeHtml(item.member_name)}${isSelfProfile(item) ? ' (you)' : ''}</option>`).join('')}</select></div></div><div class="chat-input-row"><textarea id="chat-question" aria-label="Your air-quality question" placeholder="Ask about the air around you, or mention a city in your question…" rows="2" required></textarea><button class="button button-primary" type="submit" aria-label="Send question">${icon('send')}</button></div><label class="chat-consent"><input id="share-health" type="checkbox"><span id="chat-consent-text">${escapeHtml(chatConsentText(profile))}</span></label></form></section></div>`;
 }
 
@@ -1540,7 +1620,7 @@ async function settingsPage() {
     ? `<div class="notice danger" style="margin-bottom:17px">${icon('error')}<span>Some settings could not be loaded: ${escapeHtml(settingsError)}</span><button id="retry-settings" class="button button-secondary" type="button">Retry</button></div>`
     : '';
   const recoveryQuestionCard = `<section class="card" style="margin-top:17px"><div class="card-title-row"><h2 class="card-title">${icon('help')} Recovery question</h2></div><div class="setting-row">${icon('question_answer')}<div><strong>${recoveryQuestion ? escapeHtml(recoveryQuestion) : 'Set a recovery question'}</strong><p>Used only when you forget your password. Choose an answer you will remember; it is stored as a salted hash, not plain text.</p><form id="recovery-question-form" class="inline-form"><label class="sr-only" for="recovery-question">Recovery question</label><input id="recovery-question" name="question" type="text" value="${escapeHtml(recoveryQuestion)}" placeholder="e.g. What was your first pet's name?" required minlength="5" maxlength="200"><label class="sr-only" for="recovery-answer">New recovery answer</label><input id="recovery-answer" name="answer" type="text" placeholder="New answer" autocomplete="off" required minlength="2" maxlength="200"><label class="sr-only" for="recovery-current-password">Current password</label><input id="recovery-current-password" name="current_password" type="password" placeholder="Current password" autocomplete="current-password" required><button class="button button-primary" type="submit">Save question</button></form><small id="recovery-question-status" class="small muted" role="status">${recoveryQuestion ? 'Saving again replaces both the question and the answer.' : 'Add one before using “Forgot your password?”.'}</small></div></div></section>`;
-  return `${pageHeader('PREFERENCES', 'Settings & privacy', 'Understand where information is stored and what leaves this computer.')}${settingsErrorNotice}<div class="grid grid-2"><section class="card"><div class="card-title-row"><h2 class="card-title">${icon('security')} Account and data</h2></div>${entries.slice(0,4).map(([symbol,title,body]) => `<div class="setting-row">${icon(symbol)}<div><strong>${escapeHtml(title)}</strong><p>${escapeHtml(body)}</p></div></div>`).join('')}</section><section class="card"><div class="card-title-row"><h2 class="card-title">${icon('privacy_tip')} Privacy and AI</h2></div>${entries.slice(4).map(([symbol,title,body]) => `<div class="setting-row">${icon(symbol)}<div><strong>${escapeHtml(title)}</strong><p>${escapeHtml(body)}</p></div></div>`).join('')}<div class="setting-row">${icon('logout')}<div><strong>Sign out</strong><p>End the current browser session on this device.</p><button class="button button-secondary" id="settings-signout" type="button" style="margin-top:9px">Sign out</button></div></div></section></div>${recoveryQuestionCard}${integrationsCard}<div class="notice warning" style="margin-top:17px">${icon('warning')}<span>Do not expose this local prototype directly to the public internet or use it for emergency decisions. Keep a secure backup of your original .env file, especially APP_ENCRYPTION_KEY.</span></div>`;
+  return `${pageHeader('PREFERENCES', 'Settings & privacy', 'Understand where information is stored and what leaves this computer.')}${settingsErrorNotice}<div class="grid grid-2"><section class="card"><div class="card-title-row"><h2 class="card-title">${icon('security')} Account and data</h2></div>${entries.slice(0,4).map(([symbol,title,body]) => `<div class="setting-row">${icon(symbol)}<div><strong>${escapeHtml(title)}</strong><p>${escapeHtml(body)}</p></div></div>`).join('')}</section><section class="card"><div class="card-title-row"><h2 class="card-title">${icon('privacy_tip')} Privacy and AI</h2></div>${entries.slice(4).map(([symbol,title,body]) => `<div class="setting-row">${icon(symbol)}<div><strong>${escapeHtml(title)}</strong><p>${escapeHtml(body)}</p></div></div>`).join('')}<div class="setting-row">${icon('dark_mode')}<div><strong>Appearance</strong><p>Use light or dark mode. Your choice is saved in this browser and applies to every page.</p><button class="button button-secondary" type="button" data-theme-toggle style="margin-top:9px"><span data-theme-toggle-label>Switch to dark mode</span></button></div></div><div class="setting-row">${icon('logout')}<div><strong>Sign out</strong><p>End the current browser session on this device.</p><button class="button button-secondary" id="settings-signout" type="button" style="margin-top:9px">Sign out</button></div></div></section></div>${recoveryQuestionCard}${integrationsCard}<div class="notice warning" style="margin-top:17px">${icon('warning')}<span>Do not expose this local prototype directly to the public internet or use it for emergency decisions. Keep a secure backup of your original .env file, especially APP_ENCRYPTION_KEY.</span></div>`;
 }
 
 async function renderCurrentPage(options = {}) {
@@ -1565,6 +1645,7 @@ async function renderCurrentPage(options = {}) {
     if (generation !== state.renderGeneration || page !== state.activePage) return;
     view.innerHTML = markup;
     bindPageEvents();
+    applyTheme(document.documentElement.dataset.theme);
     if (page === 'indoor') { loadIndoorGuidance(); loadIndoorReadings(); loadHomeAssistantReadings(); }
     if (page === 'planner' && state.plannerResult) bindPlannerChecks();
     if (page === 'chat') scrollChatToBottom();
@@ -1613,6 +1694,7 @@ async function checkBrowserLocation(button) {
     const position = await browserPosition();
     const coordinates = { latitude: position.coords.latitude, longitude: position.coords.longitude, accuracy: position.coords.accuracy };
     saveLocationSelection({ mode: 'coordinates', ...coordinates, label: 'Your saved device location' }, null);
+    state.chatLocationOverride = 'current';
     await loadSnapshotForCoordinates(coordinates, { label: 'Your saved device location', persist: true, quiet: false });
   } catch (error) {
     toast(error.message, 'error');
@@ -1627,7 +1709,7 @@ async function checkBrowserLocation(button) {
   // typed question), so update its location status directly.
   if (state.activePage === 'chat' && state.currentCoordinates) {
     const summary = $('.chat-location-summary span');
-    if (summary) summary.textContent = 'Using your current location by default. Mention a city in your question to check that city instead.';
+    if (summary) summary.textContent = chatLocationSummaryText(activeProfile());
     const chatLocationButton = $('#use-location-chat');
     if (chatLocationButton) chatLocationButton.innerHTML = `${icon('my_location')} Refresh my location`;
   }
@@ -1719,6 +1801,7 @@ function bindPageEvents() {
       const travelDate = $('#dest-date').value;
       const mode = $('#dest-mode').value;
       state.destinationResult = { snapshot, city, region, travelDate, mode };
+      state.chatLocationOverride = 'destination';
       const target = $('#destination-results');
       if (target) target.innerHTML = renderDestinationResult(state.destinationResult);
     } catch (error) {
@@ -1835,8 +1918,9 @@ async function sendChatMessage(event) {
   if (!question) return;
   const profileId = Number($('#chat-profile').value);
   const guidanceProfile = state.profiles.find(item => item.id === profileId) || activeProfile();
-  const city = guidanceProfile?.city || '';
-  const region = guidanceProfile?.state || '';
+  const destination = activeChatDestination();
+  const city = destination?.city || guidanceProfile?.city || '';
+  const region = destination?.region ?? guidanceProfile?.state ?? '';
   const shareHealth = $('#share-health').checked;
   state.chat.push({ role: 'user', text: question });
   const messages = $('#chat-messages');
@@ -1847,7 +1931,9 @@ async function sendChatMessage(event) {
   const button = $('button[type="submit"]', event.currentTarget);
   setBusy(button, true, 'Sending');
   try {
-    const coordinates = await ensureChatLocation();
+    // A destination check is an explicit place choice, so it takes priority
+    // over previously saved GPS coordinates unless the user re-detects location.
+    const coordinates = destination ? null : await ensureChatLocation();
     const result = await api('/api/chat', { method: 'POST', timeout: AI_REQUEST_TIMEOUT_MS, body: JSON.stringify({
       question, profile_id: profileId, city, state: region, share_health_details: shareHealth,
       latitude: coordinates?.latitude ?? null,

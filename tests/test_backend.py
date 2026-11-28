@@ -1,3 +1,4 @@
+import logging
 import os
 import sqlite3
 from pathlib import Path
@@ -349,6 +350,50 @@ def test_chat_prefers_city_mentioned_in_question(tmp_path, monkeypatch):
     assert coordinates_called == []
 
 
+def test_chat_uses_supplied_destination_city_when_no_question_location(tmp_path, monkeypatch):
+    monkeypatch.setattr(database, "DATABASE_FILE", tmp_path / "chat-destination-test.db")
+    monkeypatch.setenv("APP_ENCRYPTION_KEY", Fernet.generate_key().decode("utf-8"))
+    database.initialize_database()
+    captured = []
+    coordinates_called = []
+    monkeypatch.setattr(backend, "find_question_location", lambda question, excluded: None)
+    monkeypatch.setattr(
+        backend,
+        "fetch_location_snapshot_for_coordinates",
+        lambda *args: coordinates_called.append(args) or SAMPLE_SNAPSHOT,
+    )
+    monkeypatch.setattr(
+        backend,
+        "fetch_location_snapshot",
+        lambda city, state: captured.append((city, state)) or {**SAMPLE_SNAPSHOT, "city": city, "state": state},
+    )
+    monkeypatch.setattr(
+        backend,
+        "generate_air_quality_answer",
+        lambda question, profile, snapshot, share: {
+            "answer": "Jaipur answer.", "provider": "local_fallback", "notice": "",
+        },
+    )
+
+    with TestClient(backend.app) as client:
+        assert client.get("/").status_code == 200
+        headers = {"X-CSRF-Token": client.cookies.get("utilityforge_csrf")}
+        assert _register(client, "chat-destination", headers=headers).status_code == 200
+        profile_id = client.get("/api/profiles").json()["profiles"][0]["id"]
+        response = client.post("/api/chat", headers=headers, json={
+            "question": "Before travelling there, what should I check?",
+            "profile_id": profile_id,
+            "city": "Jaipur",
+            "state": "Rajasthan",
+            "share_health_details": False,
+        })
+
+    assert response.status_code == 200, response.text
+    assert captured == [("Jaipur", "Rajasthan")]
+    assert coordinates_called == []
+    assert response.json()["snapshot"]["city"] == "Jaipur"
+
+
 def test_notifications_generate_ai_advice_and_store_history(tmp_path, monkeypatch):
     monkeypatch.setattr(database, "DATABASE_FILE", tmp_path / "notifications-test.db")
     monkeypatch.setenv("APP_ENCRYPTION_KEY", Fernet.generate_key().decode("utf-8"))
@@ -435,6 +480,30 @@ def _register(client, username, password="A-strong-test-pass-123", headers=None)
         "age": 34, "city": "Delhi", "state": "Delhi", "medical_notes": "",
         **RECOVERY,
     })
+
+
+def test_unhandled_errors_are_logged_and_return_generic_message(tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(database, "DATABASE_FILE", tmp_path / "error-test.db")
+    monkeypatch.setenv("APP_ENCRYPTION_KEY", Fernet.generate_key().decode("utf-8"))
+    database.initialize_database()
+    backend._AUTH_FAILURES.clear()
+
+    def broken_notifications(user_id, limit=None):
+        raise RuntimeError("sensitive internal detail")
+
+    monkeypatch.setattr(backend, "get_notifications", broken_notifications)
+    caplog.set_level(logging.ERROR, logger=backend.logger.name)
+
+    with TestClient(backend.app, raise_server_exceptions=False) as client:
+        client.get("/")
+        headers = {"X-CSRF-Token": client.cookies.get(backend.CSRF_COOKIE)}
+        assert _register(client, "error-test", headers=headers).status_code == 200
+        response = client.get("/api/notifications")
+
+    assert response.status_code == 500
+    assert "Check the server log" in response.json()["detail"]
+    assert "sensitive internal detail" not in response.text
+    assert any("Unhandled request error: GET /api/notifications" in record.message for record in caplog.records)
 
 
 def test_mutating_requests_require_csrf_and_allowed_host(tmp_path, monkeypatch):
