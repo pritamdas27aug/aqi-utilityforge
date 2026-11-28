@@ -22,6 +22,16 @@ def assistant_status() -> dict[str, Any]:
     if provider == "gemini":
         model = os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip()
         configured = bool(os.getenv("GEMINI_API_KEY", "").strip())
+    elif provider in {"huggingface", "openai_compatible"}:
+        if provider == "huggingface":
+            base_url = os.getenv("HF_BASE_URL", "https://router.huggingface.co/v1").strip().rstrip("/")
+            api_key = os.getenv("HF_TOKEN", "").strip()
+            model = os.getenv("HF_MODEL", "").strip()
+        else:
+            base_url = os.getenv("OPENAI_COMPATIBLE_BASE_URL", "").strip().rstrip("/")
+            api_key = os.getenv("OPENAI_COMPATIBLE_API_KEY", "").strip()
+            model = os.getenv("OPENAI_COMPATIBLE_MODEL", "").strip()
+        configured = bool(base_url and api_key and model)
     else:
         model = os.getenv("OLLAMA_MODEL", "gpt-oss:20b").strip()
         base_url = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").strip().rstrip("/")
@@ -475,6 +485,16 @@ def _ollama_chat_url(base_url: str) -> str:
     return f"{base}/chat" if base.endswith("/api") else f"{base}/api/chat"
 
 
+def _sharing_notice(share_health_details: bool, self_profile: bool, mode: str) -> str:
+    """Describe health-detail sharing without naming a specific provider."""
+    details_owner = "Your details" if self_profile else "The selected family member's details"
+    if share_health_details and mode == "cloud":
+        return f"{details_owner} were shared with the configured cloud AI model for this answer."
+    if share_health_details:
+        return f"{details_owner} were sent only to the local AI model service on this computer."
+    return "No health notes were shared for this answer."
+
+
 def _generate_ollama_answer(full_prompt: str, share_health_details: bool, self_profile: bool = False) -> dict[str, str]:
     base_url = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").strip().rstrip("/")
     model_name = os.getenv("OLLAMA_MODEL", "gpt-oss:20b").strip()
@@ -513,20 +533,12 @@ def _generate_ollama_answer(full_prompt: str, share_health_details: bool, self_p
         raise RuntimeError("The configured AI model returned an empty response. Check that the selected model supports chat requests.")
 
     mode = "cloud" if cloud_request else "local"
-    details_owner = "Your details" if self_profile else "The selected family member's details"
-    privacy_notice = (
-        f"{details_owner} were shared with the configured cloud AI model for this answer."
-        if share_health_details and mode == "cloud"
-        else f"{details_owner} were sent only to the local AI model service on this computer."
-        if share_health_details
-        else "No health notes were shared for this answer."
-    )
     return {
         "answer": answer,
         "provider": "ollama",
         "model": model_name,
         "execution_mode": mode,
-        "notice": privacy_notice,
+        "notice": _sharing_notice(share_health_details, self_profile, mode),
     }
 
 
@@ -566,6 +578,71 @@ def _generate_gemini_answer(full_prompt: str, model_name: str) -> dict[str, str]
                 close()
 
 
+def _generate_openai_compatible_answer(
+    full_prompt: str,
+    share_health_details: bool,
+    self_profile: bool = False,
+    provider: str = "openai_compatible",
+) -> dict[str, str]:
+    """Call any OpenAI-compatible chat completions endpoint with a server-side key."""
+    if provider == "huggingface":
+        base_url = os.getenv("HF_BASE_URL", "https://router.huggingface.co/v1").strip().rstrip("/")
+        api_key = os.getenv("HF_TOKEN", "").strip()
+        model_name = os.getenv("HF_MODEL", "").strip()
+    else:
+        base_url = os.getenv("OPENAI_COMPATIBLE_BASE_URL", "").strip().rstrip("/")
+        api_key = os.getenv("OPENAI_COMPATIBLE_API_KEY", "").strip()
+        model_name = os.getenv("OPENAI_COMPATIBLE_MODEL", "").strip()
+
+    parsed = urlparse(base_url)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise RuntimeError("The configured AI service address is empty or invalid. Check the local AI provider settings.")
+    if not api_key:
+        raise RuntimeError("A cloud AI service was selected, but its API key is empty. Check the local AI provider settings.")
+    if not model_name:
+        raise RuntimeError("The configured AI model name is empty. Check the local AI provider settings.")
+
+    timeout_value = os.getenv("AI_API_TIMEOUT_SECONDS", "300").strip()
+    try:
+        timeout_seconds = max(30, min(int(timeout_value), 900))
+    except ValueError:
+        timeout_seconds = 300
+
+    response = requests.post(
+        f"{base_url}/chat/completions",
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
+        json={
+            "model": model_name,
+            "messages": [{"role": "user", "content": full_prompt}],
+            "stream": False,
+        },
+        timeout=(8, timeout_seconds),
+    )
+    if response.status_code == 404:
+        raise RuntimeError("The configured AI model could not be found. Check the model name in the local settings.")
+    if response.status_code in {401, 403}:
+        raise RuntimeError("The configured AI service rejected the request. Check the AI provider credentials in the local settings.")
+    if response.status_code == 429:
+        raise RuntimeError("The AI model is rate-limited or its quota has been reached. Retry later or check the provider usage page.")
+    response.raise_for_status()
+    payload = response.json()
+    choices = payload.get("choices") or []
+    if not choices:
+        raise RuntimeError("The AI model returned no response choices.")
+    message = choices[0].get("message") or {}
+    answer = _normalize_model_output(message.get("content") or "")
+    if not answer:
+        raise RuntimeError("The AI model returned an empty response. Check that the selected model supports chat requests.")
+
+    return {
+        "answer": answer,
+        "provider": provider,
+        "model": model_name,
+        "execution_mode": "cloud",
+        "notice": _sharing_notice(share_health_details, self_profile, "cloud"),
+    }
+
+
 def _friendly_provider_error(provider: str, error: Exception) -> str:
     """Return a provider-neutral, user-facing explanation of an AI failure."""
     message = str(error).casefold()
@@ -577,10 +654,12 @@ def _friendly_provider_error(provider: str, error: Exception) -> str:
         return "The configured AI model was not found. Check the model name in the local settings."
     if "401" in message or "403" in message or "api key" in message:
         return "The configured AI service rejected the request. Check the AI provider credentials in the local settings."
-    if provider == "gemini":
-        if "429" in message or "resource_exhausted" in message or "quota" in message:
+    if provider in {"gemini", "huggingface", "openai_compatible"}:
+        if "429" in message or "resource_exhausted" in message or "quota" in message or "rate-limited" in message:
             return "The AI model is rate-limited or its quota has been reached. Check the AI provider usage page and retry later."
-        return "The AI model could not complete the request. Check its credentials, model setting and network connection."
+        if provider == "gemini":
+            return "The AI model could not complete the request. Check its credentials, model setting and network connection."
+        return "The configured AI service could not complete the request. Check its address, model name and credentials."
     return "The AI service could not complete the request. Check the AI service settings and connection."
 
 
@@ -603,6 +682,13 @@ def generate_air_quality_answer(
             return _generate_ollama_answer(prompt, share_health_details, is_self_profile(profile))
         if provider == "gemini":
             return _generate_gemini_answer(prompt, os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip())
+        if provider in {"huggingface", "openai_compatible"}:
+            return _generate_openai_compatible_answer(
+                prompt,
+                share_health_details,
+                is_self_profile(profile),
+                provider=provider,
+            )
         raise RuntimeError("Unknown AI provider setting. Check the local AI provider configuration.")
     except Exception as error:
         reason = _friendly_provider_error(provider, error)

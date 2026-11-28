@@ -134,12 +134,19 @@ Then open <http://127.0.0.1:8000>.
 | Variable | Purpose |
 | --- | --- |
 | `APP_ENCRYPTION_KEY` | Encrypts family profile details. Never regenerate it for an existing encrypted database. |
-| `LLM_PROVIDER` | `ollama` (default, local) or `gemini` (cloud). |
+| `LLM_PROVIDER` | `ollama` (default, local), `gemini`, `huggingface`, or `openai_compatible`. |
 | `OLLAMA_MODEL` | Local model name, default `gpt-oss:20b`. |
 | `OLLAMA_API_KEY` | Only needed for Ollama Cloud; a local Ollama server needs no key. |
 | `OLLAMA_TIMEOUT_SECONDS` | Backend wait time for local model answers, default `300`. |
 | `GEMINI_MODEL` | Cloud model name. |
 | `GEMINI_API_KEY` | Required when `LLM_PROVIDER=gemini`. |
+| `AI_API_TIMEOUT_SECONDS` | Shared cloud chat timeout, default `300` (clamped to 30–900). |
+| `HF_BASE_URL` | Hugging Face chat endpoint, default `https://router.huggingface.co/v1`. |
+| `HF_TOKEN` | Hugging Face token, required when `LLM_PROVIDER=huggingface`. |
+| `HF_MODEL` | Hugging Face model ID, e.g. `meta-llama/Llama-3.1-8B-Instruct`. |
+| `OPENAI_COMPATIBLE_BASE_URL` | Base URL for any OpenAI-compatible chat service. |
+| `OPENAI_COMPATIBLE_API_KEY` | API key for `LLM_PROVIDER=openai_compatible`. |
+| `OPENAI_COMPATIBLE_MODEL` | Model name for `LLM_PROVIDER=openai_compatible`. |
 | `HOME_ASSISTANT_URL` | Optional Home Assistant base URL. |
 | `HOME_ASSISTANT_TOKEN` | Optional long-lived access token. |
 | `HOME_ASSISTANT_SENSOR_MAP` | Optional JSON map of room/vehicle sensor entity IDs. |
@@ -172,6 +179,25 @@ Indoor and vehicle AQI are never inferred from outdoor AQI. They come only from 
 > What should I check in Gurugram tomorrow morning?
 
 The question and public air-quality context are sent to an AI model for monitoring and analysis. With a local Ollama provider they stay on this computer; with a configured cloud provider they are sent to that provider. A separate checkbox controls whether the selected profile's age and optional health notes are included for that question. Do not enter medical record numbers or other highly sensitive details.
+
+For Hugging Face Inference Providers/Router:
+
+```text
+LLM_PROVIDER=huggingface
+HF_TOKEN=hf_...
+HF_MODEL=meta-llama/Llama-3.1-8B-Instruct
+```
+
+For any other OpenAI-compatible chat service, including OpenAI, Groq, Together, OpenRouter, or a self-hosted gateway:
+
+```text
+LLM_PROVIDER=openai_compatible
+OPENAI_COMPATIBLE_BASE_URL=https://api.openai.com/v1
+OPENAI_COMPATIBLE_API_KEY=...
+OPENAI_COMPATIBLE_MODEL=gpt-4o-mini
+```
+
+Keys are read only by the Python backend from `.env`; they are never sent to the browser.
 
 Hourly browser notifications use the same configured provider to summarise the air-quality data already being fetched for the selected location. They are delivered while the tab is open after you grant notification permission. Health notes are never included in notifications.
 
@@ -285,9 +311,11 @@ utilityforge_fullstack/
 │   ├── home_assistant.py
 │   └── sustainable_choices.py
 ├── tests/
+│   ├── test_air_quality.py
+│   ├── test_assistant_providers.py
 │   ├── test_backend.py
 │   ├── test_frontend_contract.py
-│   └── test_air_quality.py
+│   └── test_home_assistant.py
 └── web/
     ├── index.html
     ├── sw.js
