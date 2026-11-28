@@ -625,6 +625,8 @@ def _cloud_http_error(response: Any) -> str:
         return "The configured AI service rejected the request. Check the AI provider credentials in the local settings."
     if status == 429 or "rate" in normalized or "quota" in normalized:
         return "The AI model is rate-limited or its quota has been reached. Retry later or check the provider usage page."
+    if status == 404 and not raw:
+        return "The configured AI service returned HTTP 404. Check the service address (it should include /v1) and the model ID in the local settings."
     return f"The configured AI service returned HTTP {status}. Check the provider settings and try again."
 
 
@@ -642,6 +644,13 @@ def _generate_openai_compatible_answer(
     base_url = _env_value(url_key, default_url).rstrip("/")
     api_key = os.getenv(key_key, "").strip()
     model_name = _env_value(model_key, "")
+
+    # The NVIDIA host is frequently entered without its /v1 API prefix, which
+    # otherwise produces an opaque HTTP 404 from the chat endpoint.
+    if provider == "nvidia" and urlparse(base_url).hostname == "integrate.api.nvidia.com":
+        base_url = base_url.removesuffix("/chat/completions").rstrip("/")
+        if not urlparse(base_url).path:
+            base_url = f"{base_url}/v1"
 
     parsed = urlparse(base_url)
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:

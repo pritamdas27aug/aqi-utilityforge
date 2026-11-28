@@ -195,6 +195,45 @@ def test_cloud_provider_defaults(monkeypatch, provider, key_var, key_value, mode
     assert status["model"] == model
 
 
+@pytest.mark.parametrize(
+    "configured_base_url",
+    [
+        "https://integrate.api.nvidia.com",
+        "https://integrate.api.nvidia.com/",
+        "https://integrate.api.nvidia.com/v1/",
+        "https://integrate.api.nvidia.com/v1/chat/completions",
+    ],
+)
+def test_nvidia_base_url_variants_call_the_v1_chat_endpoint(monkeypatch, configured_base_url):
+    for key in PROVIDER_ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("LLM_PROVIDER", "nvidia")
+    monkeypatch.setenv("NVIDIA_BASE_URL", configured_base_url)
+    monkeypatch.setenv("NVIDIA_API_KEY", "nv-test-key")
+    monkeypatch.setenv("NVIDIA_MODEL", "google/gemma-3-12b-it")
+    captured = {}
+
+    def fake_post(url, headers, json, timeout):
+        captured["url"] = url
+        return FakeResponse(_chat_payload("Live data confirmed."))
+
+    monkeypatch.setattr(assistant.requests, "post", fake_post)
+
+    result = assistant.generate_air_quality_answer("Should I go out?", PROFILE, SNAPSHOT, False)
+
+    assert result["execution_mode"] == "cloud"
+    assert captured["url"] == "https://integrate.api.nvidia.com/v1/chat/completions"
+
+
+def test_http_404_without_provider_detail_mentions_the_api_prefix():
+    response = FakeResponse({}, status_code=404)
+
+    message = assistant._cloud_http_error(response)
+
+    assert "404" in message
+    assert "/v1" in message
+
+
 def test_missing_cloud_key_falls_back_without_leaking_credentials(monkeypatch):
     for key in PROVIDER_ENV_KEYS:
         monkeypatch.delenv(key, raising=False)
