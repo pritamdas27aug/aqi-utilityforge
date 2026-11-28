@@ -522,6 +522,33 @@ def test_mutating_requests_require_csrf_and_allowed_host(tmp_path, monkeypatch):
         assert wrong_host.status_code == 400
 
 
+def test_render_hostname_and_forwarded_host_are_accepted(monkeypatch):
+    monkeypatch.setenv("RENDER_EXTERNAL_HOSTNAME", "utilityforge-abc.onrender.com")
+    monkeypatch.delenv("ALLOWED_HOSTS", raising=False)
+    monkeypatch.delenv("ALLOWED_ORIGINS", raising=False)
+
+    with TestClient(backend.app) as client:
+        assert client.get("/", headers={"Host": "utilityforge-abc.onrender.com"}).status_code == 200
+        assert client.get("/", headers={"Host": "utilityforge-abc.onrender.com:443"}).status_code == 200
+        forwarded = client.get(
+            "/",
+            headers={
+                "Host": "utilityforge-abc:10000",
+                "X-Forwarded-Host": "utilityforge-abc.onrender.com",
+            },
+        )
+        assert forwarded.status_code == 200
+
+
+def test_platform_head_health_check_is_allowed(monkeypatch):
+    monkeypatch.setenv("RENDER_EXTERNAL_HOSTNAME", "utilityforge-fullstack.onrender.com")
+    monkeypatch.setenv("ALLOWED_HOSTS", "utilityforge-fullstack.onrender.com")
+
+    with TestClient(backend.app) as client:
+        response = client.head("/", headers={"Host": "127.0.0.1:10000"})
+        assert response.status_code == 200
+
+
 def test_health_check_is_reachable_from_the_container_address(monkeypatch):
     monkeypatch.setenv("ALLOWED_HOSTS", "air.example.com")
 

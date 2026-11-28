@@ -121,12 +121,30 @@ _DUMMY_SALT = "00" * 16
 _DUMMY_HASH = "00" * 64
 
 
+def _normalize_host(value: str) -> str:
+    host = value.strip().casefold().rstrip(".")
+    # Reverse proxies may forward the default HTTPS/HTTP port in Host.
+    for port in (":443", ":80"):
+        if host.endswith(port):
+            return host[: -len(port)]
+    return host
+
+
+def _platform_host() -> str:
+    # Render exposes its public hostname automatically. Accepting it avoids a
+    # failed deploy when ALLOWED_HOSTS is missing or stale after a rename.
+    return _normalize_host(os.getenv("RENDER_EXTERNAL_HOSTNAME", ""))
+
+
 def _allowed_hosts() -> set[str]:
     configured = {
-        value.strip().casefold()
+        _normalize_host(value)
         for value in os.getenv("ALLOWED_HOSTS", "").split(",")
         if value.strip()
     }
+    platform_host = _platform_host()
+    if platform_host:
+        configured.add(platform_host)
     if configured:
         return configured
     allowed = {"127.0.0.1:8000", "localhost:8000", "[::1]:8000"}
@@ -141,6 +159,9 @@ def _allowed_origins() -> set[str]:
         for value in os.getenv("ALLOWED_ORIGINS", "").split(",")
         if value.strip()
     }
+    platform_host = _platform_host()
+    if platform_host:
+        configured.add(f"https://{platform_host}")
     if configured:
         return configured
     allowed = {
@@ -338,10 +359,17 @@ def _session_payload(user: dict[str, Any]) -> dict[str, Any]:
 @app.middleware("http")
 async def protect_requests(request: Request, call_next):
     """Validate browser boundaries, CSRF, and baseline response security headers."""
-    host = request.headers.get("host", "").strip().casefold()
-    # Container health checks call 127.0.0.1 from inside the app, while the
-    # allow-list contains the public hostname. This route exposes no data.
-    if request.url.path != "/api/health" and host not in _allowed_hosts():
+    # Behind a platform proxy the public name may arrive in X-Forwarded-Host
+    # while Host carries an internal name. The app port is not public.
+    forwarded_host = request.headers.get("x-forwarded-host", "").split(",")[0].strip()
+    host = _normalize_host(forwarded_host or request.headers.get("host", ""))
+    # Internal platform health checks use the container address (for example
+    # HEAD / from 127.0.0.1:10000 on Render), not the public hostname. These
+    # two routes serve no user data, so they skip the public Host check.
+    internal_check = request.url.path == "/api/health" or (
+        request.url.path == "/" and request.method == "HEAD"
+    )
+    if not internal_check and host not in _allowed_hosts():
         return JSONResponse(
             status_code=400,
             content={"detail": "This host is not allowed. Open UtilityForge at http://127.0.0.1:8000."},
@@ -369,7 +397,7 @@ async def protect_requests(request: Request, call_next):
     return response
 
 
-@app.get("/", include_in_schema=False)
+@app.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)
 def home() -> FileResponse:
     return FileResponse(WEB_DIR / "index.html")
 
