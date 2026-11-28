@@ -1,0 +1,56 @@
+# Short-lived Fly.io deployment for UtilityForge.
+# Public URL: https://aqi-utilityforge.fly.dev
+# Secrets are set with `fly secrets set`, never stored in this file.
+
+app = 'aqi-utilityforge'
+primary_region = 'iad'
+
+[build]
+  dockerfile = 'Dockerfile'
+
+  [build.args]
+    # Fly mounts the persistent volume as root. The demo image runs as root so
+    # /app/data is writable; Docker Compose keeps the default non-root user.
+    APP_USER = 'root'
+
+[env]
+  PORT = '8000'
+  ALLOWED_HOSTS = 'aqi-utilityforge.fly.dev'
+  ALLOWED_ORIGINS = 'https://aqi-utilityforge.fly.dev'
+  COOKIE_SECURE = 'true'
+  LLM_PROVIDER = 'nvidia'
+  NVIDIA_MODEL = 'nvidia/nemotron-3.5-bolt-e4b'
+  NVIDIA_BASE_URL = 'https://integrate.api.nvidia.com/v1'
+  AI_API_TIMEOUT_SECONDS = '300'
+
+[mounts]
+  source = 'utilityforge_data'
+  destination = '/app/data'
+
+[[services]]
+  internal_port = 8000
+  protocol = 'tcp'
+  auto_stop_machines = false
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [[services.ports]]
+    port = 80
+    handlers = ['http']
+
+  [[services.ports]]
+    port = 443
+    handlers = ['tls', 'http']
+
+  [[services.http_checks]]
+    interval = '30s'
+    timeout = '5s'
+    grace_period = '20s'
+    method = 'GET'
+    path = '/api/health'
+    protocol = 'http'
+
+[[vm]]
+  cpu_kind = 'shared'
+  cpus = 1
+  memory = '512mb'

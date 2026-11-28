@@ -399,6 +399,73 @@ Store the archive off-server and test a restore before relying on it. Keep one a
 
 ---
 
+## Short-term Fly.io deployment (7-day demo)
+
+Fly.io gives a new account **$1 of credit with no credit card, valid for 7 days**. One 512 MB Machine plus a 1 GB persistent volume costs about **$0.90 for 7 days**, so it fits that credit for light use. Adding a card instead gives $5/month of usage; either way the volume keeps accounts and sessions across restarts and deploys.
+
+### 1. Files included
+
+| File | Purpose |
+|---|---|
+| `fly.toml` | App name, HTTPS ports, host/origin allow-lists, health check, and the volume mount at `/app/data` |
+| `Dockerfile` | Same image used by Compose; Fly overrides `APP_USER` to root so the mounted volume is writable |
+
+No secret values are stored in `fly.toml`; they are set with `fly secrets set`.
+
+### 2. Deploy
+
+Install and log in to the [Fly CLI](https://fly.io/docs/flyctl/install/), then run:
+
+```bash
+fly auth login
+fly apps create aqi-utilityforge
+fly volumes create utilityforge_data --region iad --size 1 --yes
+fly secrets set APP_ENCRYPTION_KEY='<paste-a-generated-key>'
+fly secrets set NVIDIA_API_KEY='<your-key>'
+fly deploy --ha=false
+```
+
+Generate the encryption key once and keep it safe:
+
+```bash
+python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+```
+
+If `aqi-utilityforge` is already taken, change `app`, `ALLOWED_HOSTS`, and `ALLOWED_ORIGINS` in `fly.toml` to your chosen name before deploying.
+
+### 3. Verify
+
+```bash
+curl https://aqi-utilityforge.fly.dev/api/health
+```
+
+Expected:
+
+```json
+{"status":"ok","application":"UtilityForge","version":"2.2.0"}
+```
+
+Then open the URL in a browser and check sign-up, sign-in, chat, and a reload after a few minutes. Create one account and keep it logged in — that is the check that the volume is working.
+
+### 4. Remove it after 7 days
+
+Destroying an app does **not** delete its volume:
+
+```bash
+fly volumes list -a aqi-utilityforge
+fly apps destroy aqi-utilityforge
+fly volumes destroy <volume-id>
+```
+
+### 5. Deployment notes
+
+- Use `--ha=false`: Fly creates two Machines by default, and a volume can only be attached to one.
+- Do not auto-stop the Machine for this demo; `fly.toml` keeps one Machine running so the first request is fast.
+- `APP_ENCRYPTION_KEY` must stay the same if you later move the database elsewhere; changing it makes encrypted profile notes unreadable.
+- The Fly image runs as root only to own the mounted volume. Docker Compose continues to use the non-root `appuser`.
+
+---
+
 ## Testing
 
 Install development dependencies and run the suite:

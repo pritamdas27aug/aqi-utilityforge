@@ -1,5 +1,9 @@
 FROM python:3.12-slim
 
+# Fly.io mounts persistent volumes as root; its short-lived deployment overrides
+# this build arg so the app can write /app/data. Docker Compose keeps appuser.
+ARG APP_USER=appuser
+
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
@@ -16,7 +20,7 @@ RUN useradd --create-home --uid 10001 appuser \
     && mkdir -p /app/data \
     && chown -R appuser:appuser /app
 
-USER appuser
+USER ${APP_USER}
 
 EXPOSE 8000
 

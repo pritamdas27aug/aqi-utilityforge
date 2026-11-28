@@ -11,7 +11,8 @@ def _read(name: str) -> str:
 def test_dockerfile_runs_one_non_root_worker_with_health_check():
     dockerfile = _read("Dockerfile")
     assert "FROM python:3.12-slim" in dockerfile
-    assert "USER appuser" in dockerfile
+    assert "ARG APP_USER=appuser" in dockerfile
+    assert "USER ${APP_USER}" in dockerfile
     assert '"--workers", "1"' in dockerfile
     assert "HEALTHCHECK" in dockerfile
     assert "/api/health" in dockerfile
@@ -58,3 +59,18 @@ def test_deployment_env_template_is_safe_to_commit():
     assert "LLM_PROVIDER=groq" in template
     assert "COOKIE_SECURE=true" in template
     assert "api_key=<" not in template.lower()
+
+
+def test_fly_config_mounts_persistent_data_and_hides_secrets():
+    fly_config = _read("fly.toml")
+    assert "app = 'aqi-utilityforge'" in fly_config
+    assert "APP_USER = 'root'" in fly_config
+    assert "source = 'utilityforge_data'" in fly_config
+    assert "destination = '/app/data'" in fly_config
+    assert "ALLOWED_HOSTS = 'aqi-utilityforge.fly.dev'" in fly_config
+    assert "ALLOWED_ORIGINS = 'https://aqi-utilityforge.fly.dev'" in fly_config
+    assert "COOKIE_SECURE = 'true'" in fly_config
+    assert "path = '/api/health'" in fly_config
+    assert "port = 443" in fly_config
+    assert "APP_ENCRYPTION_KEY" not in fly_config
+    assert "NVIDIA_API_KEY" not in fly_config
