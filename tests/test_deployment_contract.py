@@ -22,7 +22,7 @@ def test_dockerfile_runs_one_non_root_worker_with_health_check():
 def test_docker_and_git_ignore_keep_secrets_and_data_out():
     dockerignore = _read(".dockerignore")
     gitignore = _read(".gitignore")
-    for name in (".env", ".env.*", "data", "*.db", ".venv", "__pycache__"):
+    for name in (".env", ".env.*", "data", "*.db", ".venv", "__pycache__", "node_modules"):
         assert name in dockerignore
     for name in (".env", ".env.*", "!.env.example", "data/", "*.db", ".venv/", "__pycache__/"):
         assert name in gitignore
@@ -75,16 +75,39 @@ def test_fly_config_mounts_persistent_data_and_hides_secrets():
     assert "NVIDIA_API_KEY" not in fly_config
 
 
-def test_ci_runs_lint_and_tests_on_python_312():
+def test_ci_runs_all_quality_gates_on_python_312():
     workflow = _read(".github/workflows/ci.yml")
     assert 'python-version: "3.12"' in workflow
     assert "ruff check ." in workflow
+    assert "ruff format --check ." in workflow
+    assert "mypy" in workflow
     assert "python -m pytest -q" in workflow
 
 
-def test_ruff_config_enforces_import_sorting_and_common_bug_checks():
-    config = _read("ruff.toml")
+def test_ci_runs_frontend_lint_and_format_gates():
+    workflow = _read(".github/workflows/ci.yml")
+    assert "actions/setup-node@" in workflow
+    assert 'node-version: "22"' in workflow
+    assert "npm ci" in workflow
+    assert "npm run lint" in workflow
+    assert "npm run format:check" in workflow
+
+
+def test_single_python_quality_config_is_active():
+    assert not (PROJECT / "ruff.toml").exists()
+    assert not (PROJECT / "pytest.ini").exists()
+    config = _read("pyproject.toml")
     assert 'target-version = "py312"' in config
-    assert '"I"' in config
-    assert '"B"' in config
-    assert '"F"' in config
+    for rule in ('"I"', '"B"', '"F"', '"PLE"', '"PERF"', '"RUF"'):
+        assert rule in config
+    assert "--cov=app" in config
+    assert "--cov=backend" in config
+    assert "--cov-fail-under=85" in config
+    assert "magic-trailing-comma" not in config
+
+
+def test_pre_commit_uses_installed_tools_and_skips_tests_for_mypy():
+    hooks = _read(".pre-commit-config.yaml")
+    assert "language: system" in hooks
+    assert "--unsafe-fixes" not in hooks
+    assert "^(app/|backend\\.py|database\\.py|security\\.py|services/)" in hooks

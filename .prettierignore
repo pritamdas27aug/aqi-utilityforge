@@ -1,0 +1,5 @@
+node_modules/
+web/static/styles.css
+web/index.html
+web/sw.js
+*.svg

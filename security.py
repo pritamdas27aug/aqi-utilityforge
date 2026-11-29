@@ -8,7 +8,7 @@ import json
 import os
 import secrets
 from functools import lru_cache
-from typing import Any
+from typing import Any, cast
 
 from cryptography.fernet import Fernet, InvalidToken
 from dotenv import load_dotenv
@@ -38,9 +38,11 @@ def encrypt_profile_details(details: dict[str, Any]) -> str:
 def decrypt_profile_details(encrypted_text: str) -> dict[str, Any]:
     try:
         data = _load_encryption_key().decrypt(encrypted_text.encode("utf-8"))
-        return json.loads(data.decode("utf-8"))
+        return cast(dict[str, Any], json.loads(data.decode("utf-8")))
     except InvalidToken as error:
-        raise RuntimeError("This profile cannot be opened. Restore the original APP_ENCRYPTION_KEY from your backup.") from error
+        raise RuntimeError(
+            "This profile cannot be opened. Restore the original APP_ENCRYPTION_KEY from your backup."
+        ) from error
 
 
 def hash_password(password: str, salt: bytes | None = None) -> tuple[str, str]:

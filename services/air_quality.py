@@ -57,6 +57,7 @@ def _cache_location(city: str, state: str, location: dict[str, Any]) -> None:
         while len(_geocode_cache) > GEOCODE_CACHE_MAX_ENTRIES:
             _geocode_cache.popitem(last=False)
 
+
 # City-centre fallbacks are deliberately limited to known Indian cities. They
 # are used only if the public geocoder is unreachable, and are labelled as such.
 INDIAN_CITY_CENTRES: dict[str, tuple[str, str, float, float]] = {
@@ -179,7 +180,7 @@ def _fallback_city_location(city: str, state: str) -> dict[str, Any] | None:
 
 def _geocode_query(query: str) -> list[dict[str, Any]]:
     """Search the global Open-Meteo geocoder (no India-only country filter)."""
-    parameters = {"name": query, "count": 20, "language": "en", "format": "json"}
+    parameters: dict[str, str | int] = {"name": query, "count": 20, "language": "en", "format": "json"}
     response = requests.get(OPEN_METEO_GEOCODING_URL, params=parameters, timeout=REQUEST_TIMEOUT)
     response.raise_for_status()
     payload = response.json()
@@ -200,8 +201,9 @@ def find_location_coordinates(city: str, state: str = "") -> dict[str, Any]:
     if region_clean:
         queries.append(f"{city_clean}, {region_clean}")
     queries.append(city_clean)
-    for alias in CITY_ALIASES.get(city_clean.casefold(), []):
-        queries.append(f"{alias}, {region_clean}" if region_clean else alias)
+    queries.extend(
+        f"{alias}, {region_clean}" if region_clean else alias for alias in CITY_ALIASES.get(city_clean.casefold(), [])
+    )
     # Keep order but remove duplicates without losing the caller's casing.
     seen_queries: set[str] = set()
     query_texts: list[str] = []
@@ -229,8 +231,16 @@ def find_location_coordinates(city: str, state: str = "") -> dict[str, Any]:
         def score(result: dict[str, Any]) -> tuple[int, int, int]:
             result_name = _normalise(result.get("name"))
             admin_values = _result_admin_values(result)
-            exact_name = 4 if result_name in wanted_names else (
-                2 if any(result_name.startswith(item) or item.startswith(result_name) for item in wanted_names if item) else 0
+            exact_name = (
+                4
+                if result_name in wanted_names
+                else (
+                    2
+                    if any(
+                        result_name.startswith(item) or item.startswith(result_name) for item in wanted_names if item
+                    )
+                    else 0
+                )
             )
             qualifier_match = 1 if _qualifier_matches(wanted_qualifiers, admin_values) else 0
             # A matching state, province or country is the strongest disambiguator.
@@ -266,40 +276,189 @@ def find_location_coordinates(city: str, state: str = "") -> dict[str, Any]:
         fallback = _fallback_city_location(city_clean, region_clean)
         if fallback:
             return fallback
-        raise RuntimeError("The public global location service could not be reached. Check your internet connection and try again.") from last_network_error
+        raise RuntimeError(
+            "The public global location service could not be reached. Check your internet connection and try again."
+        ) from last_network_error
     qualifier_text = f" in {region_clean}" if region_clean else ""
-    raise LookupError(f"Could not find {city_clean}{qualifier_text}. Try adding its state, province or country, or use the current-location button.")
+    raise LookupError(
+        f"Could not find {city_clean}{qualifier_text}. Try adding its state, province or country, or use the current-location button."
+    )
 
 
 QUESTION_LOCATION_PREPOSITIONS = {
-    "in", "at", "near", "around", "for", "to", "about", "visiting", "visit", "from", "towards", "toward",
+    "in",
+    "at",
+    "near",
+    "around",
+    "for",
+    "to",
+    "about",
+    "visiting",
+    "visit",
+    "from",
+    "towards",
+    "toward",
 }
 QUESTION_LOCATION_STOPWORDS = {
-    "a", "an", "the", "this", "that", "these", "those", "my", "our", "your", "their", "his", "her", "its",
-    "me", "you", "us", "them", "him", "it", "here", "there", "today", "tomorrow", "tonight", "yesterday",
-    "morning", "afternoon", "evening", "night", "week", "month", "year", "day", "days", "next", "last",
-    "what", "which", "who", "when", "where", "why", "how", "should", "would", "could", "can", "will",
-    "do", "does", "did", "is", "are", "was", "were", "be", "been", "and", "or", "but", "if", "because",
-    "while", "with", "without", "of", "during", "on", "by", "over", "under", "air", "quality", "aqi",
-    "pm", "pm2", "pm25", "pm10", "levels", "level", "data", "reading", "readings", "source", "sources",
-    "information", "details", "conditions", "condition", "family", "child", "children", "kid", "kids",
-    "member", "members", "home", "house", "room", "indoor", "outdoor", "outdoors", "exercise", "activity",
-    "activities", "commute", "commuting", "travel", "travelling", "traveling", "trip", "journey", "walk",
-    "walking", "take", "taken", "pet", "pets", "dog", "dogs", "run", "running", "school", "work", "office",
-    "check", "checking", "review", "understand", "know", "plan", "plans", "please", "thanks", "explain",
-    "mean", "like", "look", "looking", "go", "going", "good", "bad", "safe", "better", "best",
+    "a",
+    "an",
+    "the",
+    "this",
+    "that",
+    "these",
+    "those",
+    "my",
+    "our",
+    "your",
+    "their",
+    "his",
+    "her",
+    "its",
+    "me",
+    "you",
+    "us",
+    "them",
+    "him",
+    "it",
+    "here",
+    "there",
+    "today",
+    "tomorrow",
+    "tonight",
+    "yesterday",
+    "morning",
+    "afternoon",
+    "evening",
+    "night",
+    "week",
+    "month",
+    "year",
+    "day",
+    "days",
+    "next",
+    "last",
+    "what",
+    "which",
+    "who",
+    "when",
+    "where",
+    "why",
+    "how",
+    "should",
+    "would",
+    "could",
+    "can",
+    "will",
+    "do",
+    "does",
+    "did",
+    "is",
+    "are",
+    "was",
+    "were",
+    "be",
+    "been",
+    "and",
+    "or",
+    "but",
+    "if",
+    "because",
+    "while",
+    "with",
+    "without",
+    "of",
+    "during",
+    "on",
+    "by",
+    "over",
+    "under",
+    "air",
+    "quality",
+    "aqi",
+    "pm",
+    "pm2",
+    "pm25",
+    "pm10",
+    "levels",
+    "level",
+    "data",
+    "reading",
+    "readings",
+    "source",
+    "sources",
+    "information",
+    "details",
+    "conditions",
+    "condition",
+    "family",
+    "child",
+    "children",
+    "kid",
+    "kids",
+    "member",
+    "members",
+    "home",
+    "house",
+    "room",
+    "indoor",
+    "outdoor",
+    "outdoors",
+    "exercise",
+    "activity",
+    "activities",
+    "commute",
+    "commuting",
+    "travel",
+    "travelling",
+    "traveling",
+    "trip",
+    "journey",
+    "walk",
+    "walking",
+    "take",
+    "taken",
+    "pet",
+    "pets",
+    "dog",
+    "dogs",
+    "run",
+    "running",
+    "school",
+    "work",
+    "office",
+    "check",
+    "checking",
+    "review",
+    "understand",
+    "know",
+    "plan",
+    "plans",
+    "please",
+    "thanks",
+    "explain",
+    "mean",
+    "like",
+    "look",
+    "looking",
+    "go",
+    "going",
+    "good",
+    "bad",
+    "safe",
+    "better",
+    "best",
 }
 
 
 def _question_location_candidates(question: str, excluded_names: list[str] | None = None) -> list[str]:
-    tokens = re.findall(r"[A-Za-z][A-Za-z'’-]*", question or "")
+    tokens = re.findall(r"[A-Za-z][A-Za-z'\u2019-]*", question or "")
     excluded = {_normalise(name) for name in (excluded_names or []) if name}
     candidates: list[str] = []
     for index, token in enumerate(tokens):
         if token.casefold() not in QUESTION_LOCATION_PREPOSITIONS:
             continue
         words: list[str] = []
-        for following in tokens[index + 1:index + 6]:
+        for following in tokens[index + 1 : index + 6]:
             normalized = _normalise(following)
             if (
                 normalized in QUESTION_LOCATION_PREPOSITIONS
@@ -351,7 +510,9 @@ def _fetch_model_for_location(location: dict[str, Any], forecast_days: int = 2) 
     except requests.Timeout as error:
         raise RuntimeError("The global air-quality service took too long to respond. Try again shortly.") from error
     except requests.RequestException as error:
-        raise RuntimeError("Could not contact the global air-quality service. Check your internet connection and try again.") from error
+        raise RuntimeError(
+            "Could not contact the global air-quality service. Check your internet connection and try again."
+        ) from error
     except ValueError as error:
         raise RuntimeError("The global air-quality service returned an unreadable response.") from error
 
@@ -365,13 +526,15 @@ def _fetch_model_for_location(location: dict[str, Any], forecast_days: int = 2) 
     european_values = hourly.get("european_aqi", []) or []
     forecast = []
     for index, time_value in enumerate(times[:36]):
-        forecast.append({
-            "time": time_value,
-            "us_aqi": aqi_values[index] if index < len(aqi_values) else None,
-            "european_aqi": european_values[index] if index < len(european_values) else None,
-            "pm2_5": pm25_values[index] if index < len(pm25_values) else None,
-            "pm10": pm10_values[index] if index < len(pm10_values) else None,
-        })
+        forecast.append(
+            {
+                "time": time_value,
+                "us_aqi": aqi_values[index] if index < len(aqi_values) else None,
+                "european_aqi": european_values[index] if index < len(european_values) else None,
+                "pm2_5": pm25_values[index] if index < len(pm25_values) else None,
+                "pm10": pm10_values[index] if index < len(pm10_values) else None,
+            }
+        )
 
     model_domain = "Automatic: CAMS Europe where available, CAMS Global elsewhere"
     logger.info(
@@ -412,7 +575,9 @@ def fetch_cams_model_estimate(city: str, state: str = "") -> dict[str, Any]:
     return _fetch_model_for_location(location)
 
 
-def fetch_model_estimate_for_coordinates(latitude: float, longitude: float, accuracy: float | None = None) -> dict[str, Any]:
+def fetch_model_estimate_for_coordinates(
+    latitude: float, longitude: float, accuracy: float | None = None
+) -> dict[str, Any]:
     """Fetch a one-time model estimate for browser-authorized coordinates; never stores GPS."""
     latitude = float(latitude)
     longitude = float(longitude)
@@ -429,7 +594,9 @@ def fetch_model_estimate_for_coordinates(latitude: float, longitude: float, accu
         "timezone": "auto",
         "coordinate_method": "Browser geolocation (permission granted)",
         "location_note": "The browser shared your coordinates for this one-time check. They are not saved to your account. The selected CAMS grid cell is regional and is not a street-level measurement.",
-        "accuracy_metres": round(float(accuracy)) if accuracy is not None and math.isfinite(float(accuracy)) and float(accuracy) >= 0 else None,
+        "accuracy_metres": round(float(accuracy))
+        if accuracy is not None and math.isfinite(float(accuracy)) and float(accuracy) >= 0
+        else None,
     }
     return _fetch_model_for_location(location)
 
@@ -470,7 +637,9 @@ def fetch_location_snapshot(city: str, state: str = "") -> dict[str, Any]:
     return snapshot
 
 
-def fetch_location_snapshot_for_coordinates(latitude: float, longitude: float, accuracy: float | None = None) -> dict[str, Any]:
+def fetch_location_snapshot_for_coordinates(
+    latitude: float, longitude: float, accuracy: float | None = None
+) -> dict[str, Any]:
     """Fetch global model data for a one-time browser location; no profile data is changed."""
     model = fetch_model_estimate_for_coordinates(latitude, longitude, accuracy)
     return {

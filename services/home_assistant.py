@@ -3,6 +3,7 @@
 Configuration is supplied in the local .env file. The application only reads
 sensor states; it does not control purifiers, switches, fans, or vehicle systems.
 """
+
 from __future__ import annotations
 
 import json

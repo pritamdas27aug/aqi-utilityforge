@@ -25,7 +25,10 @@ def test_home_assistant_not_configured_keeps_manual_entry_available(monkeypatch)
 def test_home_assistant_reads_numeric_sensor_entities(monkeypatch):
     monkeypatch.setenv("HOME_ASSISTANT_URL", "http://ha.local:8123")
     monkeypatch.setenv("HOME_ASSISTANT_TOKEN", "test-token")
-    monkeypatch.setenv("HOME_ASSISTANT_SENSOR_MAP", '{"Living room":{"pm25":"sensor.living_pm25","pm10":"sensor.living_pm10"},"Car":{"aqi":"sensor.car_aqi"}}')
+    monkeypatch.setenv(
+        "HOME_ASSISTANT_SENSOR_MAP",
+        '{"Living room":{"pm25":"sensor.living_pm25","pm10":"sensor.living_pm10"},"Car":{"aqi":"sensor.car_aqi"}}',
+    )
     calls = []
 
     def fake_get(url, headers, timeout):

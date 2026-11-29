@@ -18,6 +18,13 @@ __pycache__
 .coverage
 *.log
 
+# Frontend tooling
+node_modules
+package-lock.json
+eslint.config.js
+.prettierrc.json
+.prettierignore
+
 # Repo/test/tooling files not needed at runtime
 .git
 .gitignore
