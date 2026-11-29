@@ -84,12 +84,30 @@ def _humanize_label(value: str) -> str:
 
 
 SECTION_LABELS = {
-    "summary", "assessment", "current situation", "air quality", "air quality context",
-    "how to check", "what to check", "where to check", "when to check",
-    "practical next steps", "recommendations", "precautions", "why this matters",
-    "suggested alternatives", "important limitations", "conclusion", "explanation",
-    "source information", "data source", "health guidance", "additional information",
-    "short assessment", "remember", "key takeaways",
+    "summary",
+    "assessment",
+    "current situation",
+    "air quality",
+    "air quality context",
+    "how to check",
+    "what to check",
+    "where to check",
+    "when to check",
+    "practical next steps",
+    "recommendations",
+    "precautions",
+    "why this matters",
+    "suggested alternatives",
+    "important limitations",
+    "conclusion",
+    "explanation",
+    "source information",
+    "data source",
+    "health guidance",
+    "additional information",
+    "short assessment",
+    "remember",
+    "key takeaways",
 }
 
 
@@ -143,8 +161,19 @@ def _xml_element_to_text(element: ET.Element, depth: int = 0) -> str:
     tag = str(element.tag).split("}")[-1]
     label = _humanize_label(tag)
     root_tags = {
-        "response", "answer", "result", "output", "root", "message", "data",
-        "ul", "ol", "div", "section", "article", "p",
+        "response",
+        "answer",
+        "result",
+        "output",
+        "root",
+        "message",
+        "data",
+        "ul",
+        "ol",
+        "div",
+        "section",
+        "article",
+        "p",
     }
     list_tags = {"item", "step", "recommendation", "action", "point", "bullet", "li"}
     inline_tags = {"strong", "em", "b", "i", "span", "a", "code", "small"}
@@ -159,7 +188,7 @@ def _xml_element_to_text(element: ET.Element, depth: int = 0) -> str:
         return "\n".join(part for part in parts if part)
 
     if tag.casefold() in list_tags:
-        body = " ".join(part.strip() for part in ([own_text] + child_parts + tail_parts) if part)
+        body = " ".join(part.strip() for part in ([own_text, *child_parts, *tail_parts]) if part)
         return f"{'  ' * min(depth - 1, 2)}• {body}" if body else ""
 
     if tag.casefold() in inline_tags or re.fullmatch(r"h[1-6]", tag.casefold()):
@@ -191,7 +220,7 @@ def _strip_model_control_sections(text: str) -> str:
         for index, match in enumerate(matches):
             channel = match.group(1).casefold()
             end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
-            segment = text[match.end():end]
+            segment = text[match.end() : end]
             if channel in {"final", "answer"}:
                 final_parts.append(segment)
         if final_parts:
@@ -206,7 +235,12 @@ def _strip_model_control_sections(text: str) -> str:
     text = re.sub(r"<reasoning\b[^>]*>.*?</reasoning\s*>", "", text, flags=re.IGNORECASE | re.DOTALL)
 
     # Remove remaining Harmony-style transport/control tokens.
-    text = re.sub(r"<\|(?:im_start|im_end|fim_prefix|fim_middle|fim_suffix|ghissue|ghreview|begin_of_task|end_of_task|start|end|assistant|user|system|meta_sep|meta_start|message|return|call)\|>", "", text, flags=re.IGNORECASE)
+    text = re.sub(
+        r"<\|(?:im_start|im_end|fim_prefix|fim_middle|fim_suffix|ghissue|ghreview|begin_of_task|end_of_task|start|end|assistant|user|system|meta_sep|meta_start|message|return|call)\|>",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    )
     text = re.sub(r"<\|(?:channel|format)\|>\s*[a-zA-Z0-9_-]+", "", text, flags=re.IGNORECASE)
     return text.strip()
 
@@ -235,7 +269,9 @@ def _format_markup_as_text(text: str) -> str:
         candidate = re.sub(r"</(?:p|div|section|article|h[1-6])\s*>", "\n", candidate, flags=re.IGNORECASE)
         candidate = re.sub(r"<li\b[^>]*>", "\n• ", candidate, flags=re.IGNORECASE)
         candidate = re.sub(r"</li\s*>", "", candidate, flags=re.IGNORECASE)
-        candidate = re.sub(r"</?(?:ul|ol|p|div|section|article|h[1-6]|strong|em|b|i)\b[^>]*>", "", candidate, flags=re.IGNORECASE)
+        candidate = re.sub(
+            r"</?(?:ul|ol|p|div|section|article|h[1-6]|strong|em|b|i)\b[^>]*>", "", candidate, flags=re.IGNORECASE
+        )
 
     # Strip any remaining well-formed inline tags, but preserve their text.
     candidate = re.sub(r"</?[A-Za-z][A-Za-z0-9_.:-]*(?:\s+[^<>]*?)?\s*/?>", "", candidate)
@@ -308,7 +344,8 @@ def _normalize_model_output(raw_output: Any) -> str:
                     if key in parsed and isinstance(parsed[key], (str, list, dict)):
                         primary = _json_value_to_text(parsed[key], None)
                         extras = {
-                            name: value for name, value in parsed.items()
+                            name: value
+                            for name, value in parsed.items()
                             if name not in answer_keys and value not in (None, "", [], {})
                         }
                         extra_text = _json_value_to_text(extras) if extras else ""
@@ -344,6 +381,7 @@ def _normalize_model_output(raw_output: Any) -> str:
     candidate = re.sub(r"\n[\t ]+", "\n", candidate)
     candidate = re.sub(r"\n{3,}", "\n\n", candidate)
     return candidate.strip()
+
 
 def _as_number(value: Any) -> float | None:
     try:
@@ -526,7 +564,9 @@ def _generate_ollama_answer(full_prompt: str, share_health_details: bool, self_p
     cloud_request = parsed.scheme == "https" and parsed.netloc.casefold() in {"ollama.com", "www.ollama.com"}
 
     if cloud_request and not api_key:
-        raise RuntimeError("A cloud AI service was selected, but its API key is empty. Check the local AI provider settings.")
+        raise RuntimeError(
+            "A cloud AI service was selected, but its API key is empty. Check the local AI provider settings."
+        )
 
     headers = {"Content-Type": "application/json"}
     if api_key:
@@ -546,12 +586,16 @@ def _generate_ollama_answer(full_prompt: str, share_health_details: bool, self_p
     if response.status_code == 404:
         raise RuntimeError("The configured AI model could not be found. Check the model name in the local settings.")
     if response.status_code in {401, 403}:
-        raise RuntimeError("The configured AI service rejected the request. Check the AI provider credentials in the local settings.")
+        raise RuntimeError(
+            "The configured AI service rejected the request. Check the AI provider credentials in the local settings."
+        )
     response.raise_for_status()
     payload = response.json()
     answer = _normalize_model_output((payload.get("message") or {}).get("content") or "")
     if not answer:
-        raise RuntimeError("The configured AI model returned an empty response. Check that the selected model supports chat requests.")
+        raise RuntimeError(
+            "The configured AI model returned an empty response. Check that the selected model supports chat requests."
+        )
 
     mode = "cloud" if cloud_request else "local"
     return {
@@ -566,11 +610,15 @@ def _generate_ollama_answer(full_prompt: str, share_health_details: bool, self_p
 def _generate_gemini_answer(full_prompt: str, model_name: str) -> dict[str, str]:
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key:
-        raise RuntimeError("The selected cloud AI provider is missing its API key. Check the local AI provider settings.")
+        raise RuntimeError(
+            "The selected cloud AI provider is missing its API key. Check the local AI provider settings."
+        )
     try:
         from google import genai
     except ImportError as error:
-        raise RuntimeError("The cloud AI provider package is not installed. Install the project requirements.") from error
+        raise RuntimeError(
+            "The cloud AI provider package is not installed. Install the project requirements."
+        ) from error
 
     client = None
     try:
@@ -582,11 +630,20 @@ def _generate_gemini_answer(full_prompt: str, model_name: str) -> dict[str, str]
                 answer = _normalize_model_output(response.text or "")
                 if not answer:
                     raise RuntimeError("The AI model returned an empty response.")
-                return {"answer": answer, "provider": "gemini", "model": model_name, "execution_mode": "cloud", "notice": ""}
+                return {
+                    "answer": answer,
+                    "provider": "gemini",
+                    "model": model_name,
+                    "execution_mode": "cloud",
+                    "notice": "",
+                }
             except Exception as error:
                 last_error = error
                 message = str(error).casefold()
-                transient = any(token in message for token in ("503", "unavailable", "high demand", "429", "rate limit", "500", "502", "temporarily"))
+                transient = any(
+                    token in message
+                    for token in ("503", "unavailable", "high demand", "429", "rate limit", "500", "502", "temporarily")
+                )
                 if transient and attempt < 2:
                     time.sleep(1.0 * (attempt + 1))
                     continue
@@ -620,15 +677,25 @@ def _cloud_http_error(response: Any) -> str:
     if status == 402 or "credits" in normalized or "pre-paid" in normalized or "subscribe" in normalized:
         return "The selected AI provider requires credits or an active subscription. Check the provider account, or switch to a local model."
     if "not found for account" in normalized or ("function" in normalized and "not found" in normalized):
-        return "The configured AI model is not available for this account. Choose a different model in the local settings."
-    if "model_not_found" in normalized or "does not exist" in normalized or (status == 404 and "not found" in normalized):
+        return (
+            "The configured AI model is not available for this account. Choose a different model in the local settings."
+        )
+    if (
+        "model_not_found" in normalized
+        or "does not exist" in normalized
+        or (status == 404 and "not found" in normalized)
+    ):
         return "The configured AI model name was not found. Check the model ID in the local settings."
     if "model_not_supported" in normalized or "not supported" in normalized or "not a chat model" in normalized:
         return "The configured AI model is not supported by the selected service. Choose a chat model in the local settings."
     if status in {401, 403} or "api key" in normalized:
-        return "The configured AI service rejected the request. Check the AI provider credentials in the local settings."
+        return (
+            "The configured AI service rejected the request. Check the AI provider credentials in the local settings."
+        )
     if status == 429 or "rate" in normalized or "quota" in normalized:
-        return "The AI model is rate-limited or its quota has been reached. Retry later or check the provider usage page."
+        return (
+            "The AI model is rate-limited or its quota has been reached. Retry later or check the provider usage page."
+        )
     if status == 404 and not raw:
         return "The configured AI service returned HTTP 404. Check the service address (it should include /v1) and the model ID in the local settings."
     return f"The configured AI service returned HTTP {status}. Check the provider settings and try again."
@@ -658,9 +725,13 @@ def _generate_openai_compatible_answer(
 
     parsed = urlparse(base_url)
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        raise RuntimeError("The configured AI service address is empty or invalid. Check the local AI provider settings.")
+        raise RuntimeError(
+            "The configured AI service address is empty or invalid. Check the local AI provider settings."
+        )
     if not api_key:
-        raise RuntimeError("A cloud AI service was selected, but its API key is empty. Check the local AI provider settings.")
+        raise RuntimeError(
+            "A cloud AI service was selected, but its API key is empty. Check the local AI provider settings."
+        )
     if not model_name:
         raise RuntimeError("The configured AI model name is empty. Check the local AI provider settings.")
 
@@ -690,7 +761,9 @@ def _generate_openai_compatible_answer(
     message = choices[0].get("message") or {}
     answer = _normalize_model_output(message.get("content") or "")
     if not answer:
-        raise RuntimeError("The AI model returned an empty response. Check that the selected model supports chat requests.")
+        raise RuntimeError(
+            "The AI model returned an empty response. Check that the selected model supports chat requests."
+        )
 
     return {
         "answer": answer,
@@ -724,13 +797,17 @@ def _friendly_provider_error(provider: str, error: Exception) -> str:
     if "could not find model" in message or "404" in message:
         return "The configured AI model was not found. Check the model name in the local settings."
     if "401" in message or "403" in message or "api key" in message:
-        return "The configured AI service rejected the request. Check the AI provider credentials in the local settings."
+        return (
+            "The configured AI service rejected the request. Check the AI provider credentials in the local settings."
+        )
     if provider in CLOUD_PROVIDERS:
         if "429" in message or "resource_exhausted" in message or "quota" in message or "rate-limited" in message:
             return "The AI model is rate-limited or its quota has been reached. Check the AI provider usage page and retry later."
         if provider == "gemini":
             return "The AI model could not complete the request. Check its credentials, model setting and network connection."
-        return "The configured AI service could not complete the request. Check its address, model name and credentials."
+        return (
+            "The configured AI service could not complete the request. Check its address, model name and credentials."
+        )
     return "The AI service could not complete the request. Check the AI service settings and connection."
 
 

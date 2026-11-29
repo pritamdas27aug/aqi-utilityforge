@@ -1,0 +1,66 @@
+[project]
+name = "utilityforge"
+version = "2.2.0"
+description = "Urban Air Quality Assistant - provider-neutral AI air quality application"
+requires-python = ">=3.12"
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+src = ["app"]
+
+[tool.ruff.lint]
+select = [
+    "E4",    # Module level import not at top of file
+    "E7",    # Redundant semicolon
+    "E9",    # Syntax errors
+    "F",     # Pyflakes
+    "I",     # Isort
+    "B",     # Bugbear
+    "C4",    # Comprehensions
+    "UP",    # Pyupgrade
+    "SIM",   # Flake8-simplify
+    "TID",   # Flake8-tidy-imports
+    "PLE",   # Pylint
+    "PERF",  # Perflint
+    "RUF",   # Ruff-specific
+]
+ignore = [
+    "E501",  # Line too long (handled by formatter)
+    "B008",  # Function calls in default arguments (FastAPI deps)
+    "SIM102", "SIM108",  # Simple conditional expressions
+    "TID251",  # Relative imports (we use absolute)
+    "UP037",   # Quoted annotations (we use __future__.annotations)
+    "UP045",   # PEP 585 builtins (we support py312+)
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["F401", "B017", "S101"]
+"app/routers/__init__.py" = ["F401"]
+"app/routers/profiles.py" = ["F722", "F821", "UP037"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+line-ending = "auto"
+
+[tool.mypy]
+python_version = 3.12
+strict = true
+plugins = ["pydantic.mypy"]
+ignore_missing_imports = true
+follow_imports = "normal"
+files = ["app", "backend.py", "database.py", "security.py", "services"]
+
+[tool.pytest.ini_options]
+pythonpath = "."
+testpaths = ["tests"]
+addopts = """
+--cov=app
+--cov=backend
+--cov=database
+--cov=security
+--cov=services
+--cov-report=term-missing
+--cov-fail-under=85
+"""

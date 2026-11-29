@@ -17,7 +17,7 @@ def main() -> None:
     print("\nUtilityForge is starting.")
     print("Open http://127.0.0.1:8000 in your browser.")
     print("Keep this Terminal window open while you use the application.\n")
-    uvicorn.run("backend:app", host="127.0.0.1", port=8000, reload=False, log_level="info")
+    uvicorn.run("app.main:app", host="127.0.0.1", port=8000, reload=False, log_level="info")
 
 
 if __name__ == "__main__":

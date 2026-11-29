@@ -46,6 +46,13 @@ def database_connection() -> Iterator[sqlite3.Connection]:
         connection.close()
 
 
+def _inserted_id(cursor: sqlite3.Cursor) -> int:
+    row_id = cursor.lastrowid
+    if row_id is None:
+        raise RuntimeError("The database did not return an inserted row id.")
+    return int(row_id)
+
+
 def initialize_database() -> None:
     with database_connection() as connection:
         connection.execute("""
@@ -97,7 +104,9 @@ def initialize_database() -> None:
                 FOREIGN KEY(owner_user_id) REFERENCES users(id) ON DELETE CASCADE
             )
         """)
-        connection.execute("CREATE INDEX IF NOT EXISTS idx_indoor_readings_owner_time ON indoor_readings(owner_user_id, recorded_at DESC)")
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_indoor_readings_owner_time ON indoor_readings(owner_user_id, recorded_at DESC)"
+        )
         connection.execute("""
             CREATE TABLE IF NOT EXISTS notifications (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -113,7 +122,9 @@ def initialize_database() -> None:
                 FOREIGN KEY(owner_user_id) REFERENCES users(id) ON DELETE CASCADE
             )
         """)
-        connection.execute("CREATE INDEX IF NOT EXISTS idx_notifications_owner_time ON notifications(owner_user_id, created_at DESC, id DESC)")
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_notifications_owner_time ON notifications(owner_user_id, created_at DESC, id DESC)"
+        )
         # Older databases predate these account columns; add them without touching existing rows.
         user_columns = {row["name"] for row in connection.execute("PRAGMA table_info(users)").fetchall()}
         if "recovery_question" not in user_columns:
@@ -135,7 +146,9 @@ def initialize_database() -> None:
         """)
         connection.execute("CREATE INDEX IF NOT EXISTS idx_password_resets_hash ON password_reset_tokens(token_hash)")
         connection.execute("CREATE INDEX IF NOT EXISTS idx_password_resets_expiry ON password_reset_tokens(expires_at)")
-        reset_columns = {row["name"] for row in connection.execute("PRAGMA table_info(password_reset_tokens)").fetchall()}
+        reset_columns = {
+            row["name"] for row in connection.execute("PRAGMA table_info(password_reset_tokens)").fetchall()
+        }
         if "attempts" not in reset_columns:
             connection.execute("ALTER TABLE password_reset_tokens ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
 
@@ -195,7 +208,7 @@ def create_account(
                 "INSERT INTO users (username, display_name, password_salt, password_hash, recovery_question, recovery_answer_salt, recovery_answer_hash) VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (username_clean, name_clean, salt, saved_hash, question_clean, answer_salt, answer_hash),
             )
-            user_id = int(cursor.lastrowid)
+            user_id = _inserted_id(cursor)
             connection.execute(
                 "INSERT INTO family_profiles (owner_user_id, member_name, encrypted_details, is_primary) VALUES (?, ?, ?, 1)",
                 (user_id, "Primary profile", encrypted),
@@ -425,14 +438,27 @@ def _validate_profile(member_name: str, age: int, city: str, state: str) -> None
         raise ValueError("Enter an age between 1 and 120.")
 
 
-def add_family_profile(owner_user_id: int, member_name: str, age: int, city: str, state: str, medical_notes: str, relationship: str = "Family member", gender: str = "Prefer not to say") -> int:
+def add_family_profile(
+    owner_user_id: int,
+    member_name: str,
+    age: int,
+    city: str,
+    state: str,
+    medical_notes: str,
+    relationship: str = "Family member",
+    gender: str = "Prefer not to say",
+) -> int:
     _validate_profile(member_name, age, city, state)
     relationship_clean = relationship.strip() or "Family member"
     if relationship_clean.casefold() == "you":
         raise ValueError("Only your primary profile can represent you. Choose a different relationship.")
     details = {
-        "member_name": member_name.strip(), "relationship": relationship_clean,
-        "age": int(age), "city": city.strip(), "state": state.strip(), "medical_notes": medical_notes.strip(),
+        "member_name": member_name.strip(),
+        "relationship": relationship_clean,
+        "age": int(age),
+        "city": city.strip(),
+        "state": state.strip(),
+        "medical_notes": medical_notes.strip(),
         "gender": gender.strip() or "Prefer not to say",
     }
     encrypted = encrypt_profile_details(details)
@@ -441,10 +467,20 @@ def add_family_profile(owner_user_id: int, member_name: str, age: int, city: str
             "INSERT INTO family_profiles (owner_user_id, member_name, encrypted_details, is_primary) VALUES (?, ?, ?, 0)",
             (owner_user_id, "Family member", encrypted),
         )
-        return int(cursor.lastrowid)
+        return _inserted_id(cursor)
 
 
-def update_family_profile(owner_user_id: int, profile_id: int, member_name: str, age: int, city: str, state: str, medical_notes: str, relationship: str = "Family member", gender: str = "Prefer not to say") -> bool:
+def update_family_profile(
+    owner_user_id: int,
+    profile_id: int,
+    member_name: str,
+    age: int,
+    city: str,
+    state: str,
+    medical_notes: str,
+    relationship: str = "Family member",
+    gender: str = "Prefer not to say",
+) -> bool:
     _validate_profile(member_name, age, city, state)
     relationship_clean = relationship.strip() or "Family member"
     with database_connection() as connection:
@@ -459,8 +495,12 @@ def update_family_profile(owner_user_id: int, profile_id: int, member_name: str,
         elif relationship_clean.casefold() == "you":
             raise ValueError("Only your primary profile can represent you. Choose a different relationship.")
         details = {
-            "member_name": member_name.strip(), "relationship": relationship_clean,
-            "age": int(age), "city": city.strip(), "state": state.strip(), "medical_notes": medical_notes.strip(),
+            "member_name": member_name.strip(),
+            "relationship": relationship_clean,
+            "age": int(age),
+            "city": city.strip(),
+            "state": state.strip(),
+            "medical_notes": medical_notes.strip(),
             "gender": gender.strip() or "Prefer not to say",
         }
         encrypted = encrypt_profile_details(details)
@@ -490,10 +530,18 @@ def add_indoor_reading(
             """INSERT INTO indoor_readings
                (owner_user_id, location_name, location_type, pm25, pm10, device_aqi, source_label, notes)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-            (owner_user_id, location_name.strip(), location_type, pm25, pm10, device_aqi,
-             source_label.strip() or "Manual reading", notes.strip()),
+            (
+                owner_user_id,
+                location_name.strip(),
+                location_type,
+                pm25,
+                pm10,
+                device_aqi,
+                source_label.strip() or "Manual reading",
+                notes.strip(),
+            ),
         )
-        return int(cursor.lastrowid)
+        return _inserted_id(cursor)
 
 
 def get_indoor_readings(owner_user_id: int, location_name: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
@@ -542,9 +590,17 @@ def add_notification(
             """INSERT INTO notifications
                (owner_user_id, title, body, aqi, category, location_label, provider)
                VALUES (?, ?, ?, ?, ?, ?, ?)""",
-            (owner_user_id, title.strip(), body.strip(), aqi, category.strip(), location_label.strip(), provider.strip()),
+            (
+                owner_user_id,
+                title.strip(),
+                body.strip(),
+                aqi,
+                category.strip(),
+                location_label.strip(),
+                provider.strip(),
+            ),
         )
-        return int(cursor.lastrowid)
+        return _inserted_id(cursor)
 
 
 def get_notifications(owner_user_id: int, limit: int = 20) -> list[dict[str, Any]]:
@@ -555,10 +611,7 @@ def get_notifications(owner_user_id: int, limit: int = 20) -> list[dict[str, Any
                ORDER BY created_at DESC, id DESC LIMIT ?""",
             (owner_user_id, max(1, min(limit, 100))),
         ).fetchall()
-    return [
-        {**dict(row), "is_read": bool(row["is_read"])}
-        for row in rows
-    ]
+    return [{**dict(row), "is_read": bool(row["is_read"])} for row in rows]
 
 
 def mark_notification_read(owner_user_id: int, notification_id: int) -> bool:

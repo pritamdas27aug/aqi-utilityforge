@@ -1,0 +1,28 @@
+// Extracted from app.js during ES module split.
+import { state } from '../state.js';
+import { activeProfile, profileRelationship } from '../profiles.js';
+import { escapeHtml, icon, formatSnapshotSummary } from '../formatters.js';
+import { pageHeader } from '../ui.js';
+import { sourceSnapshot } from '../air-quality.js';
+
+function dashboardPage() {
+  const profile = activeProfile();
+  if (!profile) return '<div class="empty-state">No household profile found.</div>';
+  const greeting = new Date().getHours() < 12 ? 'Good morning' : new Date().getHours() < 17 ? 'Good afternoon' : 'Good evening';
+  const snapshot = state.snapshot;
+  const modelAqi = snapshot?.model?.current?.us_aqi;
+  const hasModel = modelAqi !== undefined && modelAqi !== null;
+  const locationLabel = state.snapshotLocationLabel || `${profile.city}, ${profile.state}`;
+  const action = `<button class="button button-secondary" id="use-location-dashboard">${icon('my_location')} Use my location</button><button class="button button-primary" id="refresh-dashboard">${icon('refresh')} Refresh air data</button>`;
+  return `${pageHeader('HOUSEHOLD AIR-QUALITY OVERVIEW', `${greeting}, ${profile.member_name.split(' ')[0]}!`, 'Check local conditions anywhere in the world, then decide what is practical for your household.', action)}
+    <div class="dashboard-hero"><section class="welcome-panel"><span class="eyebrow-pill">YOUR FAMILY AIR-QUALITY COMPANION</span><h1>Breathe smarter. Live healthier.</h1><p>Use your saved device location or search for any city worldwide. UtilityForge shows the global model estimate, pollutant values and the time of the model update.</p></section><section class="last-sync-card tone-${escapeHtml(snapshot?.model?.current_tone || 'neutral')}"><div class="sync-top">${icon('public')} SELECTED LOCATION</div><strong>${escapeHtml(locationLabel)}</strong><small>${snapshot ? formatSnapshotSummary(snapshot) : 'No air-quality check has been completed yet.'}</small><div style="margin-top:13px"><span class="pill ${hasModel ? snapshot?.model?.current_tone || 'good' : 'warn'}">${hasModel ? 'Global model estimate available' : 'Check air quality to load data'}</span></div><p class="small muted" style="margin-top:10px">When you grant location permission, the coordinates are saved only in this browser so a refresh can request fresh air-quality data for the same place. Clear them in Settings at any time.</p></section></div>
+    ${snapshot ? sourceSnapshot(snapshot) : `<section class="card location-start-card"><div class="empty-state"><div>${icon('air')}</div><strong>Get air quality for your area</strong><p>Use the location button to request permission from your browser, or search for a city in India or anywhere else in the world.</p><div class="inline-actions"><button class="button button-primary" id="use-location-dashboard-empty">${icon('my_location')} Detect my location</button><button class="button button-secondary" data-go="air-quality">${icon('search')} Search a city</button></div></div></section>`}
+    <div class="section-row"><div><h2>Practical actions for today</h2><p>General suggestions; check current local data before making plans.</p></div></div><div class="grid grid-3"><article class="recommendation-card"><span class="recommendation-icon">${icon('schedule')}</span><h3>Check before outdoor activity</h3><p>Review the latest model estimate and timestamp before exercising or planning children's outdoor activities. Conditions can vary across neighbourhoods.</p></article><article class="recommendation-card"><span class="recommendation-icon">${icon('home')}</span><h3>Reduce indoor pollution sources</h3><p>Use kitchen exhaust while cooking, avoid indoor smoking or burning, and clean settled dust with damp methods.</p></article><article class="recommendation-card"><span class="recommendation-icon">${icon('commute')}</span><h3>Plan fewer separate journeys</h3><p>Combine errands where practical and consider shared or public transport. Choose active travel only when outdoor conditions and the route are suitable.</p></article></div>
+    <div class="section-row"><div><h2>Family wellness profiles</h2><p>Choose a household member to tailor your questions and daily guidance.</p></div><button class="button button-secondary" id="manage-family">${icon('group_add')} Manage family</button></div><div class="grid grid-4">${state.profiles.map(profileCardMini).join('')}</div>
+    <div class="section-row"><div><h2>Quick actions</h2><p>Go directly to the tool you need.</p></div></div><div class="grid grid-4"><button class="quick-action" data-go="chat">${icon('auto_awesome')}<strong>Ask UtilityForge AI</strong><small>Ask about a place, activity or precaution.</small></button><button class="quick-action" data-go="destination">${icon('near_me')}<strong>Check destination</strong><small>Review city-level air-quality data worldwide.</small></button><button class="quick-action" data-go="planner">${icon('calendar_month')}<strong>Plan my day</strong><small>Get routine and lower-emission suggestions.</small></button><button class="quick-action" data-go="indoor">${icon('home_health')}<strong>Indoor air guide</strong><small>Explore practical room-by-room steps.</small></button></div>`;
+}
+function profileCardMini(profile) {
+  return `<article class="family-mini-card"><div class="family-mini-head"><div class="avatar">${escapeHtml(profile.member_name.slice(0, 1).toUpperCase())}</div><div><strong>${escapeHtml(profile.member_name)}</strong><small>${escapeHtml(profileRelationship(profile))} · ${escapeHtml(profile.age)} years</small></div></div><p>${escapeHtml(profile.city)}, ${escapeHtml(profile.state)}</p></article>`;
+}
+
+export { dashboardPage, profileCardMini };

@@ -23,6 +23,9 @@ data/*.db-wal
 .coverage
 *.log
 
+# Frontend tooling
+node_modules/
+
 # macOS
 .DS_Store
 

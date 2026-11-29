@@ -31,7 +31,7 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
 
 # One worker only: sign-in, chat and recovery throttles are kept in memory.
 # Port 8000 must stay private; Caddy handles public HTTPS on 80/443.
-CMD ["uvicorn", "backend:app", \
+CMD ["uvicorn", "app.main:app", \
      "--host", "0.0.0.0", \
      "--port", "8000", \
      "--workers", "1", \

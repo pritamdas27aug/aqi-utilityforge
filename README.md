@@ -468,17 +468,29 @@ fly volumes destroy <volume-id>
 
 ## Testing
 
-Install development dependencies and run the suite:
+Install development dependencies and run the Python suite:
 
 ```bash
 python -m pip install -r requirements-dev.txt
 ruff check .
+ruff format --check .
+mypy
 python -m pytest -q
 ```
 
-`ruff.toml` keeps imports sorted, catches common bugs, and enforces lightweight style rules. The same lint and test commands run in GitHub Actions on pushes and pull requests to `main`.
+`pyproject.toml` is the single Python quality config. It keeps imports sorted, catches common bugs, enforces lightweight style rules, type-checks every source module, and requires 85% coverage across `app/`, `backend.py`, `database.py`, `security.py`, and `services/`. The Python gates and the frontend lint/format checks run in GitHub Actions on pushes and pull requests to `main`.
 
-The tests use mocked provider responses. They validate request construction, auth and recovery behaviour, CSRF and Host/Origin enforcement, profile ownership, location handling, frontend contracts, and error states. They do not prove that an external provider or a local smart-home device is reachable from your machine.
+Frontend tooling is independent:
+
+```bash
+npm install
+npm run lint
+npm run format:check
+```
+
+Pre-commit hooks are configured in `.pre-commit-config.yaml`. Install them with `pre-commit install`; the hooks use the same Ruff and mypy versions declared in `requirements-dev.txt` and skip test files for mypy.
+
+The tests use mocked provider responses. They validate request construction, auth and recovery behaviour, CSRF and Host/Origin enforcement, profile ownership, location handling, router mounting, frontend contracts, and error states. They do not prove that an external provider or a local smart-home device is reachable from your machine.
 
 Manual browser checks are documented in [`LOCATION_AND_AQI_TESTING.md`](LOCATION_AND_AQI_TESTING.md).
 
@@ -488,48 +500,71 @@ Manual browser checks are documented in [`LOCATION_AND_AQI_TESTING.md`](LOCATION
 
 ```text
 utilityforge_fullstack/
-├── backend.py
+├── backend.py              # compatibility shim for older imports
 ├── database.py
 ├── security.py
 ├── run_app.py
 ├── setup_env.py
 ├── requirements.txt
 ├── requirements-dev.txt
-├── ruff.toml
-├── pytest.ini
+├── pyproject.toml
+├── .pre-commit-config.yaml
+├── package.json
+├── eslint.config.js
+├── .prettierrc.json
 ├── .github/
 │   └── workflows/
 │       └── ci.yml
+├── app/
+│   ├── __init__.py
+│   ├── config.py
+│   ├── main.py
+│   ├── models.py
+│   ├── services.py
+│   ├── state.py
+│   └── routers/
+│       ├── __init__.py
+│       ├── air_quality.py
+│       ├── auth.py
+│       ├── chat.py
+│       ├── indoor.py
+│       ├── notifications.py
+│       ├── planner.py
+│       ├── profiles.py
+│       ├── settings.py
+│       └── system.py
+├── services/
+│   ├── air_quality.py
+│   ├── assistant.py
+│   ├── daily_routine.py
+│   ├── home_assistant.py
+│   ├── indoor_air.py
+│   └── sustainable_choices.py
+├── tests/
+│   ├── test_air_quality.py
+│   ├── test_app_structure.py
+│   ├── test_assistant_providers.py
+│   ├── test_backend.py
+│   ├── test_deployment_contract.py
+│   ├── test_frontend_contract.py
+│   └── test_home_assistant.py
 ├── Dockerfile
 ├── .dockerignore
 ├── compose.yaml
 ├── Caddyfile
+├── fly.toml
 ├── .env.example
 ├── deploy.env.example
 ├── README.md
 ├── UI_REDESIGN_NOTES.md
 ├── LOCATION_AND_AQI_TESTING.md
-├── design_reference/
-│   └── DESIGN.md
-├── services/
-│   ├── air_quality.py
-│   ├── assistant.py
-│   ├── daily_routine.py
-│   ├── indoor_air.py
-│   ├── home_assistant.py
-│   └── sustainable_choices.py
-├── tests/
-│   ├── test_air_quality.py
-│   ├── test_assistant_providers.py
-│   ├── test_backend.py
-│   ├── test_frontend_contract.py
-│   └── test_home_assistant.py
 └── web/
     ├── index.html
     ├── sw.js
     └── static/
+        ├── app.js         # classic-script entry
+        ├── js/            # ES modules
         ├── styles.css
-        ├── app.js
         └── favicon.svg
 ```
 
