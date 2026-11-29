@@ -79,7 +79,7 @@ def test_ci_runs_lint_and_tests_on_python_312():
     workflow = _read(".github/workflows/ci.yml")
     assert 'python-version: "3.12"' in workflow
     assert "ruff check ." in workflow
-    assert "pytest -q" in workflow
+    assert "python -m pytest -q" in workflow
 
 
 def test_ruff_config_enforces_import_sorting_and_common_bug_checks():

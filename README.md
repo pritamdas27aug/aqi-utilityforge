@@ -496,6 +496,7 @@ utilityforge_fullstack/
 ├── requirements.txt
 ├── requirements-dev.txt
 ├── ruff.toml
+├── pytest.ini
 ├── .github/
 │   └── workflows/
 │       └── ci.yml
