@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
+import html
 import json
 import logging
 import os
 import re
 import time
-import html
 import xml.etree.ElementTree as ET
 from typing import Any
 from urllib.parse import urlparse

@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import re
 import sqlite3
+from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 from security import (
     create_session_token,
@@ -268,7 +269,7 @@ def verify_user_password(user_id: int, password: str) -> bool:
 
 
 def invalidate_password_resets(user_id: int) -> None:
-    now = datetime.now(timezone.utc).isoformat()
+    now = datetime.now(UTC).isoformat()
     with database_connection() as connection:
         connection.execute(
             "UPDATE password_reset_tokens SET used_at = ? WHERE owner_user_id = ? AND used_at IS NULL",
@@ -278,7 +279,7 @@ def invalidate_password_resets(user_id: int) -> None:
 
 def record_password_reset_failure(token: str, limit: int = 5) -> int:
     """Count a wrong recovery answer and invalidate the session at the limit."""
-    now = datetime.now(timezone.utc).isoformat()
+    now = datetime.now(UTC).isoformat()
     token_hash = hash_reset_token(token)
     with database_connection() as connection:
         row = connection.execute(
@@ -303,7 +304,7 @@ def record_password_reset_failure(token: str, limit: int = 5) -> int:
 
 def get_password_reset_owner(token: str) -> int | None:
     """Return the account for a valid reset session without consuming it."""
-    now = datetime.now(timezone.utc).isoformat()
+    now = datetime.now(UTC).isoformat()
     with database_connection() as connection:
         row = connection.execute(
             "SELECT owner_user_id FROM password_reset_tokens WHERE token_hash = ? AND used_at IS NULL AND expires_at > ? AND attempts < 5",
@@ -313,7 +314,7 @@ def get_password_reset_owner(token: str) -> int | None:
 
 
 def create_password_reset(user_id: int, token: str, expires_at: datetime) -> None:
-    now = datetime.now(timezone.utc).isoformat()
+    now = datetime.now(UTC).isoformat()
     with database_connection() as connection:
         connection.execute("DELETE FROM password_reset_tokens WHERE expires_at <= ?", (now,))
         # Only one active reset session per account; a newly requested question
@@ -331,7 +332,7 @@ def create_password_reset(user_id: int, token: str, expires_at: datetime) -> Non
 def consume_password_reset(token: str) -> int | None:
     """Return the account id for a valid, unused token and consume it atomically."""
     token_hash = hash_reset_token(token)
-    now = datetime.now(timezone.utc).isoformat()
+    now = datetime.now(UTC).isoformat()
     with database_connection() as connection:
         row = connection.execute(
             """SELECT id, owner_user_id FROM password_reset_tokens
@@ -364,13 +365,13 @@ def set_user_password(user_id: int, password: str) -> None:
 
 def create_auth_session(user_id: int, remember_me: bool = True) -> tuple[str, datetime]:
     token = create_session_token()
-    expires = datetime.now(timezone.utc) + timedelta(days=30 if remember_me else 1)
+    expires = datetime.now(UTC) + timedelta(days=30 if remember_me else 1)
     with database_connection() as connection:
         connection.execute(
             "INSERT INTO auth_sessions (owner_user_id, token_hash, expires_at) VALUES (?, ?, ?)",
             (user_id, hash_session_token(token), expires.isoformat()),
         )
-        connection.execute("DELETE FROM auth_sessions WHERE expires_at <= ?", (datetime.now(timezone.utc).isoformat(),))
+        connection.execute("DELETE FROM auth_sessions WHERE expires_at <= ?", (datetime.now(UTC).isoformat(),))
     return token, expires
 
 
@@ -378,7 +379,7 @@ def get_user_for_session(token: str | None) -> dict[str, Any] | None:
     if not token:
         return None
     token_hash = hash_session_token(token)
-    now = datetime.now(timezone.utc).isoformat()
+    now = datetime.now(UTC).isoformat()
     with database_connection() as connection:
         row = connection.execute(
             "SELECT users.id, users.username, users.display_name FROM auth_sessions "

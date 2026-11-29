@@ -472,8 +472,11 @@ Install development dependencies and run the suite:
 
 ```bash
 python -m pip install -r requirements-dev.txt
+ruff check .
 python -m pytest -q
 ```
+
+`ruff.toml` keeps imports sorted, catches common bugs, and enforces lightweight style rules. The same lint and test commands run in GitHub Actions on pushes and pull requests to `main`.
 
 The tests use mocked provider responses. They validate request construction, auth and recovery behaviour, CSRF and Host/Origin enforcement, profile ownership, location handling, frontend contracts, and error states. They do not prove that an external provider or a local smart-home device is reachable from your machine.
 
@@ -492,6 +495,10 @@ utilityforge_fullstack/
 ├── setup_env.py
 ├── requirements.txt
 ├── requirements-dev.txt
+├── ruff.toml
+├── .github/
+│   └── workflows/
+│       └── ci.yml
 ├── Dockerfile
 ├── .dockerignore
 ├── compose.yaml

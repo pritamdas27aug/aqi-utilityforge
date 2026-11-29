@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from pathlib import Path
 
 from cryptography.fernet import Fernet
@@ -55,10 +56,8 @@ def main() -> None:
     values.setdefault("ALLOWED_HOSTS", "")
     values.setdefault("ALLOWED_ORIGINS", "")
     env_file.write_text("".join(f"{key}={value}\n" for key, value in values.items()), encoding="utf-8")
-    try:
+    with contextlib.suppress(OSError):
         env_file.chmod(0o600)
-    except OSError:
-        pass
     print(f"Settings file: {env_file}")
     print("Open-Meteo/CAMS air-quality estimates work without an API key.")
     print("Home Assistant settings are optional and only needed for connected indoor/vehicle sensors.")
@@ -73,4 +72,4 @@ if __name__ == "__main__":
         main()
     except Exception as error:
         print(f"Setup could not finish: {error}")
-        raise SystemExit(1)
+        raise SystemExit(1) from error

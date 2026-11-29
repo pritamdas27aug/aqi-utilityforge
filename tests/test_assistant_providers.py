@@ -5,7 +5,6 @@ import requests
 
 from services import assistant
 
-
 SNAPSHOT = {
     "city": "Delhi",
     "state": "Delhi",

@@ -9,7 +9,8 @@ import secrets
 import threading
 import time
 from collections import defaultdict, deque
-from datetime import datetime, timedelta, timezone
+from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
@@ -22,12 +23,12 @@ from pydantic import BaseModel, Field
 from database import (
     add_family_profile,
     add_indoor_reading,
-    create_account,
-    create_auth_session,
-    delete_auth_session,
     add_notification,
     consume_password_reset,
+    create_account,
+    create_auth_session,
     create_password_reset,
+    delete_auth_session,
     get_account_recovery_question,
     get_family_profiles,
     get_indoor_readings,
@@ -43,21 +44,21 @@ from database import (
     remove_family_profile,
     set_user_password,
     set_user_recovery_question,
-    verify_recovery_answer,
-    verify_user_password,
     sign_in,
     update_family_profile,
+    verify_recovery_answer,
+    verify_user_password,
 )
+from security import create_reset_token, password_matches
 from services.air_quality import (
     fetch_location_snapshot,
     fetch_location_snapshot_for_coordinates,
     find_question_location,
 )
-from security import create_reset_token, password_matches
 from services.assistant import assistant_status, generate_air_quality_answer, is_self_profile
 from services.daily_routine import build_daily_routine
-from services.indoor_air import get_indoor_air_guidance
 from services.home_assistant import get_home_assistant_air_readings
+from services.indoor_air import get_indoor_air_guidance
 from services.sustainable_choices import suggest_lower_emission_choices
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -357,7 +358,7 @@ def _session_payload(user: dict[str, Any]) -> dict[str, Any]:
 
 
 @app.middleware("http")
-async def protect_requests(request: Request, call_next):
+async def protect_requests(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
     """Validate browser boundaries, CSRF, and baseline response security headers."""
     # Behind a platform proxy the public name may arrive in X-Forwarded-Host
     # while Host carries an internal name. The app port is not public.
@@ -530,7 +531,7 @@ def recovery_question(payload: RecoveryQuestionInput, request: Request) -> dict[
             detail="No recovery question is set for that username. Sign in and add one in Settings & Privacy.",
         )
     token = create_reset_token()
-    create_password_reset(account["id"], token, datetime.now(timezone.utc) + timedelta(minutes=15))
+    create_password_reset(account["id"], token, datetime.now(UTC) + timedelta(minutes=15))
     return {
         "question": account["question"],
         "reset_token": token,

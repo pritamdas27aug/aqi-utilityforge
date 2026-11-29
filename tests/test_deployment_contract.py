@@ -1,6 +1,5 @@
 from pathlib import Path
 
-
 PROJECT = Path(__file__).resolve().parents[1]
 
 
@@ -74,3 +73,18 @@ def test_fly_config_mounts_persistent_data_and_hides_secrets():
     assert "port = 443" in fly_config
     assert "APP_ENCRYPTION_KEY" not in fly_config
     assert "NVIDIA_API_KEY" not in fly_config
+
+
+def test_ci_runs_lint_and_tests_on_python_312():
+    workflow = _read(".github/workflows/ci.yml")
+    assert 'python-version: "3.12"' in workflow
+    assert "ruff check ." in workflow
+    assert "pytest -q" in workflow
+
+
+def test_ruff_config_enforces_import_sorting_and_common_bug_checks():
+    config = _read("ruff.toml")
+    assert 'target-version = "py312"' in config
+    assert '"I"' in config
+    assert '"B"' in config
+    assert '"F"' in config

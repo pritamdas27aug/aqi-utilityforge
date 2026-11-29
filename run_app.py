@@ -28,4 +28,4 @@ if __name__ == "__main__":
     except Exception as error:
         print(f"UtilityForge could not start: {error}")
         print("Check the installation steps in README.md, then try again.")
-        raise SystemExit(1)
+        raise SystemExit(1) from error

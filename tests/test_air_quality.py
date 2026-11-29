@@ -5,9 +5,7 @@ from unittest.mock import Mock
 import pytest
 import requests
 
-from services import air_quality
-from services import assistant
-
+from services import air_quality, assistant
 
 MODEL_SAMPLE = {
     "status": "available",
